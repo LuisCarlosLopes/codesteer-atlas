@@ -3321,3 +3321,58 @@ def test_observabilidade_on_nao_duplica_evento_de_custo(tmp_path, monkeypatch):
     assert event["tool"] == "atlas_search"
     assert "relevance_usage" in event
     obs.reset_observability_state_for_tests()
+
+
+def test_atlas_status_stale_reasons_pending_cap_and_sessions(tmp_path, monkeypatch):
+    """`get_status_data` combina head_moved, watcher_pending e working_tree_dirty com cap de 20."""
+    from codesteer_atlas import server
+
+    index_dir = tmp_path / ".code-index"
+    index_dir.mkdir()
+    monkeypatch.setattr(server, "INDEX_DIR_PATH", index_dir)
+    monkeypatch.setattr(server, "_index_workspace_root", lambda: tmp_path)
+    monkeypatch.setattr(server, "get_git_head_sha", lambda _ws: "new-sha")
+    monkeypatch.setattr(
+        server,
+        "get_active_pending_files",
+        lambda _idx, limit=None: [f"src/w_{i:02d}.py" for i in range(15)],
+    )
+    monkeypatch.setattr(
+        server,
+        "get_dirty_indexed_files",
+        lambda _ws, _files, limit=None: [f"src/d_{i:02d}.py" for i in range(10)],
+    )
+    monkeypatch.setattr(server, "count_active_sessions", lambda _idx: 2)
+    monkeypatch.setattr(server.StorageBackend, "exists", lambda self: True)
+    monkeypatch.setattr(server.StorageBackend, "get_manifest", lambda self: MOCK_MANIFEST)
+
+    status = server.get_status_data()
+    assert status["is_stale"] is True
+    assert status["stale_reasons"] == ["head_moved", "watcher_pending", "working_tree_dirty"]
+    assert status["pending_files_count"] == 25
+    assert len(status["pending_files"]) == 20
+    assert status["active_sessions"] == 2
+
+
+def test_spawn_background_reindex_respects_cross_process_debounce(tmp_path, capsys):
+    """`.reindex.last` recente impede disparo duplicado entre sessões."""
+    from codesteer_atlas import server
+    from codesteer_atlas.session_cache import record_background_reindex
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    index_dir = workspace / ".code-index"
+    index_dir.mkdir()
+    record_background_reindex(index_dir)
+
+    with (
+        patch("codesteer_atlas.server.INDEX_DIR_PATH", index_dir),
+        patch("codesteer_atlas.storage.StorageBackend.exists", return_value=True),
+        patch("codesteer_atlas.server._index_workspace_root", return_value=workspace),
+        patch("codesteer_atlas.server._index_needs_full_conversion", return_value=False),
+        patch("codesteer_atlas.server.subprocess.Popen") as mock_popen,
+    ):
+        server._spawn_background_reindex()
+
+    mock_popen.assert_not_called()
+    assert "outra sessão" in capsys.readouterr().err

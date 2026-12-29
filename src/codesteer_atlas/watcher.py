@@ -21,7 +21,11 @@ import threading
 from pathlib import Path
 from typing import Callable, Mapping, Optional
 
-from codesteer_atlas.config import WATCH_DEBOUNCE_S, WATCH_ENV_FLAG
+from codesteer_atlas.config import (
+    PENDING_FILES_STATUS_LIMIT,
+    WATCH_DEBOUNCE_S,
+    WATCH_ENV_FLAG,
+)
 from codesteer_atlas.indexer import load_atlasignore_spec, should_ignore
 
 # Estados declarados do watcher (Princípio VI): `atlas_status` sempre diz por que
@@ -30,6 +34,34 @@ WATCH_DISABLED = "disabled"
 WATCH_ACTIVE = "active"
 WATCH_UNAVAILABLE = "unavailable"
 WATCH_FAILED = "failed"
+
+# Registro leve dos triggers ativos indexado por `index_dir` resolvido, para que
+# `atlas_status` consulte `pending_files` sem quebrar o retorno str da ativação.
+_ACTIVE_TRIGGERS_LOCK = threading.Lock()
+_ACTIVE_TRIGGERS: dict[str, "DebouncedReindexTrigger"] = {}
+
+
+def _registry_key(index_dir: Path) -> str:
+    return str(Path(index_dir).resolve())
+
+
+def get_active_pending_files(
+    index_dir: Path, limit: Optional[int] = PENDING_FILES_STATUS_LIMIT
+) -> list[str]:
+    """Devolve os arquivos pendentes do watcher ativo associado a `index_dir`."""
+    with _ACTIVE_TRIGGERS_LOCK:
+        trigger = _ACTIVE_TRIGGERS.get(_registry_key(index_dir))
+    if trigger is None:
+        return []
+    return trigger.pending_files(limit=limit)
+
+
+def clear_active_watcher(index_dir: Path) -> None:
+    """Remove e cancela o trigger ativo registrado para `index_dir`."""
+    with _ACTIVE_TRIGGERS_LOCK:
+        trigger = _ACTIVE_TRIGGERS.pop(_registry_key(index_dir), None)
+    if trigger is not None:
+        trigger.cancel()
 
 
 def event_paths(event: object) -> list[Path]:
@@ -78,6 +110,34 @@ class DebouncedReindexTrigger:
         self._index_dir = Path(index_dir).resolve() if index_dir is not None else None
         self._lock = threading.Lock()
         self._timer: Optional[threading.Timer] = None
+        self._pending_files: set[str] = set()
+
+    def _relative_posix(self, path: Path) -> Optional[str]:
+        try:
+            rel = path.relative_to(self.workspace_path)
+        except ValueError:
+            return None
+        return rel.as_posix()
+
+    def pending_files(self, limit: Optional[int] = None) -> list[str]:
+        """Retorna lista ordenada dos caminhos relativos pendentes desde o último disparo."""
+        with self._lock:
+            items = sorted(self._pending_files)
+        if limit is not None:
+            return items[: max(0, limit)]
+        return items
+
+    def has_pending_changes(self) -> bool:
+        """True quando há ao menos um arquivo aceito aguardando reindexação."""
+        with self._lock:
+            return bool(self._pending_files)
+
+    def clear_pending(self) -> list[str]:
+        """Limpa o conjunto de pendentes e devolve o snapshot ordenado."""
+        with self._lock:
+            snapshot = sorted(self._pending_files)
+            self._pending_files.clear()
+        return snapshot
 
     def accepts(self, path: Path) -> bool:
         """True quando o caminho é relevante para a indexação."""
@@ -114,7 +174,10 @@ class DebouncedReindexTrigger:
         if not self.accepts(path):
             return False
 
+        rel_path = self._relative_posix(path)
         with self._lock:
+            if rel_path is not None:
+                self._pending_files.add(rel_path)
             if self._timer is not None:
                 return False
             timer = self._timer_factory(self._debounce_s, self._fire)
@@ -126,10 +189,16 @@ class DebouncedReindexTrigger:
 
     def _fire(self) -> None:
         with self._lock:
+            snapshot = sorted(self._pending_files)
+            self._pending_files.clear()
             self._timer = None
         try:
             self._spawn()
         except Exception as e:
+            # Preserva os caminhos pendentes se o spawn falhar, evitando perda de staleness.
+            if snapshot:
+                with self._lock:
+                    self._pending_files.update(snapshot)
             print(f"[atlas] Watcher: falha ao disparar a reindexação: {e}", file=sys.stderr)
 
     def cancel(self) -> None:
@@ -190,6 +259,10 @@ def start_watcher_if_enabled(
             file=sys.stderr,
         )
         return WATCH_FAILED
+
+    if index_dir is not None:
+        with _ACTIVE_TRIGGERS_LOCK:
+            _ACTIVE_TRIGGERS[_registry_key(index_dir)] = trigger
 
     print(
         f"[atlas] Watcher ativo em '{workspace_path}' "
