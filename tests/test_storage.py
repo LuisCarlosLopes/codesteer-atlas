@@ -1180,6 +1180,77 @@ def test_atlas_rerank_zero_desliga_toda_reordenacao_inclusive_ce(temp_storage, m
     assert scores == sorted(scores, reverse=True)
 
 
+def test_structural_mode_ppr_acrescenta_graph_a_match_arms(temp_storage, monkeypatch):
+    _seed_two_chunks(temp_storage)
+    _write_synthetic_graph(
+        temp_storage.index_dir,
+        [
+            SimpleNamespace(file_path="src/main.py", scope_name="main"),
+            SimpleNamespace(file_path="src/utils.py", scope_name="helper"),
+        ],
+    )
+    monkeypatch.delenv("ATLAS_RERANK_MODEL", raising=False)
+    monkeypatch.setenv("ATLAS_STRUCTURAL_MODE", "ppr")
+
+    outcome = temp_storage.search_hybrid(
+        query_vector=VEC_A, query_text="main", filters={}, top_k=5, structural=True
+    )
+
+    assert any("graph" in r.match_arms for r in outcome.results)
+    assert "structural_arm_unavailable" not in outcome.warnings
+
+
+def test_rerank_segments_no_storage_usa_project_tokens_com_cache(temp_storage, monkeypatch):
+    chunks = [
+        CodeChunk(
+            id="p1",
+            file_path="src/banner.py",
+            repo="codesteer-atlas",
+            start_line=1,
+            end_line=5,
+            scope_type="function",
+            scope_name="codesteer_banner",
+            language="python",
+            content="def codesteer_banner(): return 'codesteer'",
+            indexed_at="2026-06-05T12:00:00Z",
+            vector=VEC_A,
+        ),
+        CodeChunk(
+            id="p2",
+            file_path="src/search.py",
+            repo="codesteer-atlas",
+            start_line=1,
+            end_line=5,
+            scope_type="function",
+            scope_name="getUserById",
+            language="python",
+            content="def getUserById(uid): return uid",
+            indexed_at="2026-06-05T12:00:00Z",
+            vector=VEC_B,
+        ),
+    ]
+    temp_storage.store_chunks(chunks)
+    monkeypatch.delenv("ATLAS_RERANK_MODEL", raising=False)
+    monkeypatch.setenv("ATLAS_RERANK_SEGMENTS", "1")
+
+    outcome = temp_storage.search_hybrid(
+        query_vector=VEC_A, query_text="codesteer user_id", filters={}, top_k=2
+    )
+
+    assert outcome.results[0].scope_name == "getUserById"
+    # Segunda chamada reaproveita o cache de project_tokens enquanto o manifest não muda
+    calls = {"n": 0}
+    original = temp_storage.get_manifest
+
+    def _spy():
+        calls["n"] += 1
+        return original()
+
+    monkeypatch.setattr(temp_storage, "get_manifest", _spy)
+    assert temp_storage._get_project_tokens() == frozenset({"codesteer", "atlas"})
+    assert calls["n"] == 0
+
+
 def test_purpose_persistido_e_retornado_por_lookup(temp_storage):
     """Purpose semântico persiste como coluna irmã e é recuperado pelo lookup."""
     purpose = "Valida credenciais e cria a sessão do usuário."

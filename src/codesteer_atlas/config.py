@@ -353,6 +353,8 @@ IMPORT_RESOLUTION_TIERS: dict[str, frozenset[str]] = {
             "php",
             "ruby",
             "swift",
+            "c",
+            "cpp",
         }
     ),
     "none": frozenset(
@@ -364,8 +366,6 @@ IMPORT_RESOLUTION_TIERS: dict[str, frozenset[str]] = {
             "dart",
             "pascal",
             "vb6",
-            "c",
-            "cpp",
             "sql",
             "bash",
             "yaml",
@@ -497,3 +497,60 @@ def resolve_git_history_window(
             f"A janela histórica aceita de 1 a {GIT_HISTORY_MAX_MONTHS} meses."
         )
     return commits, months
+
+
+# ---------------------------------------------------------------------------
+# v4.0 — ranking por segmentos de identificador (2.4.4) e PPR estrutural (2.4.6)
+# Adicionado ao final para minimizar conflitos com branches paralelas; defaults
+# conservadores até medição por classe no golden set (Princípio III).
+# ---------------------------------------------------------------------------
+
+RERANK_SEGMENTS_ENV_FLAG = "ATLAS_RERANK_SEGMENTS"
+RERANK_SEGMENT_WEIGHT = 0.25
+
+STRUCTURAL_MODE_ENV_FLAG = "ATLAS_STRUCTURAL_MODE"
+STRUCTURAL_PPR_ALPHA = 0.25
+STRUCTURAL_PPR_ITERATIONS = 25
+STRUCTURAL_PPR_TOLERANCE = 1e-6
+
+# ---------------------------------------------------------------------------
+# v4.0 — aliases JS/TS, barrels/re-exports e FrameworkResolvers (heurísticos)
+# ---------------------------------------------------------------------------
+
+FRAMEWORK_EDGE_ORIGIN = "framework_heuristic"
+BARREL_MAX_DEPTH = 3
+TSCONFIG_EXTENDS_MAX_DEPTH = 8
+
+# ---------------------------------------------------------------------------
+# v4.0 — Segurança de contexto e expansão adaptativa (item 2.4.5)
+# Bloco mantido ao final do arquivo para reduzir conflitos entre branches.
+# ---------------------------------------------------------------------------
+
+EXPAND_WINDOW_MIN_LINES = 120
+EXPAND_CALLSITE_WINDOW_LINES = 28
+# Ligado por padrão; "0"/"false" desliga esqueletização/janelamento no expand.
+EXPAND_SKELETON_ENV_FLAG = "ATLAS_EXPAND_SKELETON"
+SECRET_REDACTION_MARKER = "[REDACTED_SECRET]"
+CONTEXT_POLYMORPHIC_LIMIT = 8
+
+# ---------------------------------------------------------------------------
+# v4.0 — Coordenação multi-sessão, pending_files e dirty tree (item 2.4.7)
+# Bloco mantido ao final do arquivo para reduzir conflitos entre branches.
+# ---------------------------------------------------------------------------
+
+PENDING_FILES_STATUS_LIMIT = 20
+GIT_DIRTY_TIMEOUT_S = 1.5
+SESSIONS_REGISTRY_FILENAME = ".sessions.json"
+SESSIONS_LOCK_FILENAME = ".sessions.lock"
+SESSION_STALE_TTL_S = 3600
+REINDEX_LAST_TIMESTAMP_FILENAME = ".reindex.last"
+
+# ---------------------------------------------------------------------------
+# v4.0 — scip-guard (2.4.2) e atlas-census (2.4.3)
+# ---------------------------------------------------------------------------
+
+SCIP_GUARD_ENV_FLAG = "ATLAS_SCIP_GUARD"
+SCIP_ALLOW_DOWNGRADE_ENV_FLAG = "ATLAS_ALLOW_SCIP_DOWNGRADE"
+CENSUS_LARGE_DATA_BYTES = 100 * 1024
+CENSUS_MINIFIED_LINE_CHARS = 500
+CENSUS_SAMPLE_BYTES = 4096

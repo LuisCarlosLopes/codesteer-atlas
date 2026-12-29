@@ -1,4 +1,5 @@
 import argparse
+import atexit
 import hashlib
 import json
 import os
@@ -9,7 +10,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePath
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 from urllib.parse import unquote, urlparse
 
 # 1. Duplica o file descriptor real do stdout (fd 1) para uso exclusivo do
@@ -58,10 +59,12 @@ from codesteer_atlas.config import (  # noqa: E402
     DEFAULT_INDEX_DIR,
     EXPAND_OUTLINE_MAX_MEMBERS,
     EXPAND_OUTLINE_MIN_CHARS,
+    EXPAND_WINDOW_MIN_LINES,
     GRAPH_FILENAME,
     GRAPH_HTML_FILENAME,
     GRAPH_PATH_MAX_HOPS,
     GRAPH_RESPONSE_MAX_CHARS,
+    PENDING_FILES_STATUS_LIMIT,
     RESPONSE_BUDGET_BRIEF0_MAX_TOKENS,
     RESPONSE_BUDGET_BRIEF1_MAX_TOKENS,
     RESPONSE_BUDGET_CONTEXT_COMPACT_MAX_BYTES,
@@ -98,6 +101,13 @@ from codesteer_atlas.context_optimization import (  # noqa: E402
     validate_expand_refs,
 )
 from codesteer_atlas.embeddings import FASTEMBED_MODEL_NAME, EmbeddingEngine  # noqa: E402
+from codesteer_atlas.expand_helpers import (  # noqa: E402
+    build_drift_notice,
+    expand_skeleton_enabled,
+    redact_secrets,
+    skeletonize_long_function,
+    window_around_lines,
+)
 from codesteer_atlas.graph import (  # noqa: E402
     affected,
     bfs_path,
@@ -132,8 +142,21 @@ from codesteer_atlas.semantic import (  # noqa: E402
     semantic_enabled,
     semantic_index_state,
 )
+from codesteer_atlas.session_cache import (  # noqa: E402
+    MtimeJsonCache,
+    count_active_sessions,
+    get_dirty_indexed_files,
+    record_background_reindex,
+    register_session,
+    should_skip_background_reindex,
+    unregister_session,
+)
 from codesteer_atlas.storage import StorageBackend, _version_tuple  # noqa: E402
-from codesteer_atlas.watcher import WATCH_DISABLED, start_watcher_if_enabled  # noqa: E402
+from codesteer_atlas.watcher import (  # noqa: E402
+    WATCH_DISABLED,
+    get_active_pending_files,
+    start_watcher_if_enabled,
+)
 
 # 4. Patch defensivo no SDK do MCP: se um tool handler síncrono demorar o
 # suficiente para o cliente desistir (timeout) e enviar `notifications/cancelled`,
@@ -457,6 +480,9 @@ def _index_workspace_root() -> Path:
     return resolved.parent if resolved.parent != resolved else resolved
 
 
+_GRAPH_JSON_CACHE = MtimeJsonCache()
+
+
 def _read_resolution_coverage(graph_path: Path) -> dict:
     """
     Bloco `resolution_coverage` do grafo (DECISÃO-005).
@@ -468,12 +494,10 @@ def _read_resolution_coverage(graph_path: Path) -> dict:
     unknown = {"status": "unknown", "reason": "index_version_below_2_2_0"}
     if not graph_path.exists():
         return unknown
-    try:
-        with open(graph_path, "r", encoding="utf-8") as f:
-            coverage = json.load(f).get("resolution_coverage")
-    except Exception as e:
-        print(f"[atlas] Falha ao ler resolution_coverage de graph.json: {e}", file=sys.stderr)
+    data = _GRAPH_JSON_CACHE.load_json(graph_path)
+    if data is None:
         return unknown
+    coverage = data.get("resolution_coverage")
     return coverage if isinstance(coverage, dict) else unknown
 
 
@@ -499,6 +523,31 @@ def _semantic_status(storage: StorageBackend, ctx: "Optional[Context]" = None, e
     }
 
 
+def _scip_guard_status_block(graph_path: Path) -> dict:
+    """Expõe `scip_guard` em `atlas_status` apenas quando presente em `graph.json`."""
+    if not graph_path.exists():
+        return {}
+    try:
+        with open(graph_path, "r", encoding="utf-8") as f:
+            scip = json.load(f).get("scip")
+    except Exception:
+        return {}
+    if not isinstance(scip, dict):
+        return {}
+    guard_status = scip.get("guard_status")
+    guard_warning = scip.get("guard_warning")
+    if not guard_status and scip.get("status") != "preserved_by_guard":
+        return {}
+    payload: dict = {"status": scip.get("status"), "edges": int(scip.get("edges", 0) or 0)}
+    if guard_status:
+        payload["guard_status"] = guard_status
+    if guard_warning:
+        payload["guard_warning"] = guard_warning
+    if scip.get("head_sha"):
+        payload["head_sha"] = scip.get("head_sha")
+    return {"scip_guard": payload}
+
+
 def _observability_status_block() -> dict:
     """
     Bloco `observability` de `atlas_status`: AUSENTE quando
@@ -511,7 +560,13 @@ def _observability_status_block() -> dict:
 
 
 def get_status_data(ctx: "Optional[Context]" = None) -> dict:
-    """Função auxiliar para obter os metadados e status de diagnóstico do índice."""
+    """
+    Obtém metadados e status de diagnóstico do índice.
+
+    `pending_files` reúne a união deduplicada dos arquivos pendentes do watcher
+    ativo e dos arquivos indexados com modificações locais no Git, capada em
+    `PENDING_FILES_STATUS_LIMIT`; `pending_files_count` informa o total antes do cap.
+    """
     storage = StorageBackend(index_dir=INDEX_DIR_PATH)
     reindexing = is_reindex_locked(INDEX_DIR_PATH)
     graph_path = storage.index_dir / GRAPH_FILENAME
@@ -530,6 +585,10 @@ def get_status_data(ctx: "Optional[Context]" = None) -> dict:
             "last_indexed_at": None,
             "git_head_sha": None,
             "is_stale": False,
+            "stale_reasons": [],
+            "pending_files_count": 0,
+            "pending_files": [],
+            "active_sessions": 0,
             "languages_indexed": [],
             "reindexing": reindexing,
             "graph_available": False,
@@ -539,18 +598,35 @@ def get_status_data(ctx: "Optional[Context]" = None) -> dict:
             "semantic": _semantic_status(storage, ctx),
             "relevance": relevance_status(),
             "context_optimization": context_optimization_status(),
+            **_scip_guard_status_block(graph_path),
             **_observability_status_block(),
         }
 
     try:
         manifest = storage.get_manifest()
+        workspace_root = _index_workspace_root()
 
         # Staleness é calculada a partir do workspace pai do índice resolvido [C],
         # não do CWD do processo (que pode ser arbitrário em clientes MCP).
-        current_git_sha = get_git_head_sha(_index_workspace_root())
-        is_stale = False
-        if current_git_sha and manifest.git_head_sha:
-            is_stale = current_git_sha != manifest.git_head_sha
+        current_git_sha = get_git_head_sha(workspace_root)
+        head_moved = bool(
+            current_git_sha
+            and manifest.git_head_sha
+            and current_git_sha != manifest.git_head_sha
+        )
+        watcher_pending = get_active_pending_files(INDEX_DIR_PATH, limit=None)
+        dirty_files = get_dirty_indexed_files(
+            workspace_root, manifest.files.keys(), limit=None
+        )
+        stale_reasons: list[str] = []
+        if head_moved:
+            stale_reasons.append("head_moved")
+        if watcher_pending:
+            stale_reasons.append("watcher_pending")
+        if dirty_files:
+            stale_reasons.append("working_tree_dirty")
+        combined_pending = sorted(set(watcher_pending) | set(dirty_files))
+        is_stale = bool(stale_reasons)
 
         return {
             "index_exists": True,
@@ -564,6 +640,10 @@ def get_status_data(ctx: "Optional[Context]" = None) -> dict:
             "last_indexed_at": manifest.last_indexed_at,
             "git_head_sha": manifest.git_head_sha,
             "is_stale": is_stale,
+            "stale_reasons": stale_reasons,
+            "pending_files_count": len(combined_pending),
+            "pending_files": combined_pending[:PENDING_FILES_STATUS_LIMIT],
+            "active_sessions": count_active_sessions(INDEX_DIR_PATH),
             "languages_indexed": manifest.languages_indexed,
             "reindexing": reindexing,
             "graph_available": graph_path.exists(),
@@ -573,6 +653,7 @@ def get_status_data(ctx: "Optional[Context]" = None) -> dict:
             "semantic": _semantic_status(storage, ctx),
             "relevance": relevance_status(),
             "context_optimization": context_optimization_status(),
+            **_scip_guard_status_block(graph_path),
             **_observability_status_block(),
         }
     except Exception as e:
@@ -581,6 +662,10 @@ def get_status_data(ctx: "Optional[Context]" = None) -> dict:
             "index_exists": True,
             "error": str(e),
             "index_resolution": INDEX_RESOLUTION_SOURCE,
+            "stale_reasons": [],
+            "pending_files_count": 0,
+            "pending_files": [],
+            "active_sessions": count_active_sessions(INDEX_DIR_PATH),
             "reindexing": reindexing,
             "graph_available": False,
             "graph_viewer_path": None,
@@ -589,6 +674,7 @@ def get_status_data(ctx: "Optional[Context]" = None) -> dict:
             "semantic": _semantic_status(storage, ctx, e),
             "relevance": relevance_status(),
             "context_optimization": context_optimization_status(),
+            **_scip_guard_status_block(graph_path),
             **_observability_status_block(),
         }
 
@@ -1388,6 +1474,7 @@ def _atlas_context_impl(
 def atlas_expand(
     refs: list[str],
     include_content: bool = True,
+    focus_lines: Optional[list[int]] = None,
     ctx: "Context | None" = None,
 ) -> str:
     """
@@ -1401,22 +1488,28 @@ def atlas_expand(
     Pass up to five `ref` values from a compact `atlas_search` response. Each ref
     identifies a chunk in the current index (not a historical snapshot).
     Legacy Base64 references are also supported. If the file changed or the
-    chunk is gone, the item is marked obsolete without returning stale lines.
+    chunk is gone, the item is marked obsolete without returning stale lines
+    (with a structured `drift` notice on `file_changed`).
     Content comes from the original symbol's indexed line range, including text
-    truncated during indexing. If content_complete is false, pass next_ref to
-    atlas_expand again and concatenate content in content_range order (character
-    offsets, exclusive end). Follow next_ref only if the remaining content is
-    needed; a complete symbol requires all its pages. Continuations are tied to
-    the file hash and need no session cache.
+    truncated during indexing. Known secrets and sensitive config values are
+    redacted with `[REDACTED_SECRET]`. If content_complete is false, pass
+    next_ref to atlas_expand again and concatenate content in content_range
+    order (character offsets, exclusive end). Follow next_ref only if the
+    remaining content is needed; a complete symbol requires all its pages.
+    Continuations are tied to the file hash and need no session cache.
 
     A large class comes back as its header plus `outline`: the class's methods,
     each with its own `ref` and line range. Expand only the methods you need;
-    follow next_ref only if you really need the whole class body.
+    follow next_ref only if you really need the whole class body. Long
+    functions/methods are skeletonized (or windowed when `focus_lines` is
+    provided) with `next_ref` pointing to `:0:raw` for the full body.
 
     Args:
         refs: Start with 1–2 search refs; add only needed evidence (hard limit 5).
         include_content: When true (default), include symbol content when it fits
             the search response budget.
+        focus_lines: Optional 1-indexed lines to keep windowed context around
+            when expanding long functions/methods.
 
     Returns:
         JSON with `results` (location, optional content, optional obsolescence
@@ -1424,7 +1517,7 @@ def atlas_expand(
     """
     _obs_start = time.monotonic()
     try:
-        return _atlas_expand_impl(refs, include_content, ctx, _obs_start)
+        return _atlas_expand_impl(refs, include_content, ctx, _obs_start, focus_lines=focus_lines)
     except Exception as e:
         _finish_observed_error(
             "atlas_expand",
@@ -1436,8 +1529,13 @@ def atlas_expand(
 
 
 def prepare_expand_delivery(
-    storage: StorageBackend, workspace: Path, refs: list[str], *, include_content: bool = True,
+    storage: StorageBackend,
+    workspace: Path,
+    refs: list[str],
+    *,
+    include_content: bool = True,
     budget: Optional[response_budget.ResponseBudget] = None,
+    focus_lines: Optional[Sequence[int]] = None,
 ) -> tuple[str, response_budget.ResponseMeasurement]:
     """Mesma validação e serialização para expansões no MCP e no benchmark."""
     from codesteer_atlas.rationale import decode_references_json, deserialize_rationale_ref
@@ -1503,6 +1601,11 @@ def prepare_expand_delivery(
                     "file_path": rel_path,
                     "lines": [chunk["start_line"], chunk["end_line"]],
                     "symbol": chunk["scope_name"],
+                    "drift": build_drift_notice(
+                        indexed_hash=expected or decoded["file_hash"],
+                        current_hash=current_hash,
+                        file_exists=source_bytes is not None,
+                    ),
                 }
             )
             warnings.append("expand_obsolete")
@@ -1533,27 +1636,90 @@ def prepare_expand_delivery(
                 items.append({"ref": ref, "status": "obsolete", "reason": "invalid_line_range"})
                 warnings.append("expand_obsolete")
                 continue
-            content = "".join(source_lines[start - 1:end])
+            content_lines = source_lines[start - 1:end]
+            raw_content = "".join(content_lines)
+            # Redige segredos antes de calcular offsets/paginação e cut_page.
+            content, redacted_count = redact_secrets(raw_content, rel_path)
+            if redacted_count > 0:
+                entry["secrets_redacted"] = redacted_count
+                warnings.append("secrets_redacted")
             offset = decoded.get("offset", 0)
+            is_raw = bool(decoded.get("raw"))
             if offset > len(content) or (offset and offset == len(content)):
                 items.append({"ref": ref, "status": "invalid_ref", "reason": "invalid_offset"})
                 warnings.append("expand_invalid_ref")
                 continue
             outline = None
-            if offset == 0 and len(content) > EXPAND_OUTLINE_MIN_CHARS and expand_outline_enabled():
+            if (
+                offset == 0
+                and not is_raw
+                and len(content) > EXPAND_OUTLINE_MIN_CHARS
+                and expand_outline_enabled()
+            ):
                 outline = build_class_outline(chunk, storage.get_chunks_in_range(rel_path, start, end))
             if outline is not None:
-                # Classe grande: cabeçalho + métodos com `ref`; `next_ref` segue o corpo inteiro.
+                # Classe grande: cabeçalho extraído do `content` já redigido para
+                # preservar offsets e evitar vazamento de bloco cruzando `header_end`.
                 header_end, members = outline
-                header = "".join(source_lines[start - 1:header_end])
+                header_line_count = max(0, header_end - start + 1)
+                redacted_lines = content.split("\n")
+                header_parts = [line + "\n" for line in redacted_lines[:-1]] + [redacted_lines[-1]]
+                header = "".join(header_parts[:header_line_count])
+                header_offset = len(header)
                 entry["content"] = header
-                entry["content_range"] = [0, len(header)]
+                entry["content_range"] = [0, header_offset]
                 entry["content_complete"] = False
                 entry["outline"] = members[:EXPAND_OUTLINE_MAX_MEMBERS]
                 if len(members) > EXPAND_OUTLINE_MAX_MEMBERS:
                     entry["outline_omitted"] = len(members) - EXPAND_OUTLINE_MAX_MEMBERS
-                entry["next_ref"] = f'{decoded["chunk_id"]}:{expected}:{len(header)}'
+                entry["next_ref"] = f'{decoded["chunk_id"]}:{expected}:{header_offset}'
                 warnings.append("expand_class_outline")
+            elif (
+                offset == 0
+                and not is_raw
+                and chunk.get("scope_type") in {"function", "method"}
+                and expand_skeleton_enabled()
+                and len(content_lines) > EXPAND_WINDOW_MIN_LINES
+            ):
+                if focus_lines:
+                    windowed, windows = window_around_lines(content, start, focus_lines)
+                    if windows and windowed != content:
+                        entry["content"] = windowed
+                        entry["content_range"] = [0, len(windowed)]
+                        entry["content_complete"] = False
+                        entry["windowed"] = True
+                        entry["windows"] = windows
+                        entry["total_lines"] = len(content_lines)
+                        entry["next_ref"] = f'{decoded["chunk_id"]}:{expected}:0:raw'
+                        warnings.append("expand_windowed")
+                    else:
+                        stop = min(len(content), budget.max_chars)
+                        entry["content"] = content[:stop]
+                        entry["content_range"] = [0, stop]
+                        entry["content_complete"] = stop == len(content)
+                        if stop < len(content):
+                            entry["next_ref"] = f'{decoded["chunk_id"]}:{expected}:{stop}'
+                            warnings.append("expand_more_available")
+                else:
+                    skeleton = skeletonize_long_function(
+                        content, start, str(chunk.get("scope_type") or "")
+                    )
+                    if skeleton != content:
+                        entry["content"] = skeleton
+                        entry["content_range"] = [0, len(skeleton)]
+                        entry["content_complete"] = False
+                        entry["skeletonized"] = True
+                        entry["total_lines"] = len(content_lines)
+                        entry["next_ref"] = f'{decoded["chunk_id"]}:{expected}:0:raw'
+                        warnings.append("expand_skeletonized")
+                    else:
+                        stop = min(len(content), budget.max_chars)
+                        entry["content"] = content[:stop]
+                        entry["content_range"] = [0, stop]
+                        entry["content_complete"] = stop == len(content)
+                        if stop < len(content):
+                            entry["next_ref"] = f'{decoded["chunk_id"]}:{expected}:{stop}'
+                            warnings.append("expand_more_available")
             else:
                 # Limita o trabalho do serializador antes da verificação final de bytes/tokens.
                 stop = min(len(content), offset + budget.max_chars)
@@ -1561,7 +1727,8 @@ def prepare_expand_delivery(
                 entry["content_range"] = [offset, stop]
                 entry["content_complete"] = stop == len(content)
                 if stop < len(content):
-                    entry["next_ref"] = f'{decoded["chunk_id"]}:{expected}:{stop}'
+                    raw_suffix = ":raw" if is_raw else ""
+                    entry["next_ref"] = f'{decoded["chunk_id"]}:{expected}:{stop}{raw_suffix}'
                     warnings.append("expand_more_available")
 
         refs_json = chunk.get("references_json")
@@ -1572,11 +1739,19 @@ def prepare_expand_delivery(
                 if rationale_ref is None:
                     continue
                 if rationale_ref.kind == "annotation":
+                    text_value = rationale_ref.text
+                    if isinstance(text_value, str):
+                        text_value, ref_redactions = redact_secrets(text_value, rel_path)
+                        if ref_redactions > 0:
+                            entry["secrets_redacted"] = (
+                                entry.get("secrets_redacted", 0) + ref_redactions
+                            )
+                            warnings.append("secrets_redacted")
                     rationale_refs.append(
                         {
                             "kind": "annotation",
                             "key": rationale_ref.key,
-                            "text": rationale_ref.text,
+                            "text": text_value,
                         }
                     )
                 else:
@@ -1608,7 +1783,12 @@ def prepare_expand_delivery(
         decoded = decode_expand_ref(item["ref"])
         assert decoded is not None
         file_hash = manifest.files[item["file_path"]]
-        item["next_ref"] = f'{decoded["chunk_id"]}:{file_hash}:{item["content_range"][1]}'
+        if item.get("skeletonized") or item.get("windowed"):
+            # Offsets de esqueleto/janela não batem com o corpo integral; aponta para :0:raw.
+            item["next_ref"] = f'{decoded["chunk_id"]}:{file_hash}:0:raw'
+        else:
+            raw_suffix = ":raw" if decoded.get("raw") else ""
+            item["next_ref"] = f'{decoded["chunk_id"]}:{file_hash}:{item["content_range"][1]}{raw_suffix}'
         payload["warnings"] = sorted(set(payload.get("warnings", [])) | {"expand_more_available"})
         return True
 
@@ -1627,13 +1807,19 @@ def _atlas_expand_impl(
     include_content: bool,
     ctx: "Context | None",
     _obs_start: float,
+    *,
+    focus_lines: Optional[Sequence[int]] = None,
 ) -> str:
     _resolve_index_dir_via_roots(ctx)
     storage = StorageBackend(index_dir=INDEX_DIR_PATH)
     if not storage.exists():
         raise _index_not_found_error(storage)
     text, _measurement = prepare_expand_delivery(
-        storage, _index_workspace_root(), refs, include_content=include_content,
+        storage,
+        _index_workspace_root(),
+        refs,
+        include_content=include_content,
+        focus_lines=focus_lines,
     )
     final = json.loads(text)
     return _finish_observed(
@@ -1801,6 +1987,7 @@ def atlas_index(
     paths: Optional[list[str]] = None,
     full: bool = False,
     dry_run: bool = False,
+    allow_scip_downgrade: bool = False,
     ctx: "Context | None" = None,
 ) -> str:
     """
@@ -1935,7 +2122,8 @@ def atlas_index(
     )
 
     if full or not paths:
-        result = _spawn_index_subprocess(workspace_path, paths, full)
+        spawn_kwargs = {"allow_scip_downgrade": True} if allow_scip_downgrade else {}
+        result = _spawn_index_subprocess(workspace_path, paths, full, **spawn_kwargs)
 
         response = {
             "workspace": str(workspace_path),
@@ -1962,7 +2150,15 @@ def atlas_index(
 
         return json.dumps(response, separators=(",", ":"), ensure_ascii=False)
 
-    stats = index_workspace(workspace_path, INDEX_DIR_PATH, paths=paths, full=full, ctx=ctx)
+    index_kwargs = {"allow_scip_downgrade": True} if allow_scip_downgrade else {}
+    stats = index_workspace(
+        workspace_path,
+        INDEX_DIR_PATH,
+        paths=paths,
+        full=full,
+        ctx=ctx,
+        **index_kwargs,
+    )
 
     response = {
         "workspace": str(workspace_path),
@@ -1987,6 +2183,16 @@ def atlas_index(
         # sem interromper a indexação — omiti-la aqui seria degradação silenciosa.
         "scip_status": stats.scip_status,
         "scip_edges": stats.scip_edges,
+        **(
+            {"scip_guard_status": stats.scip_guard_status}
+            if getattr(stats, "scip_guard_status", None)
+            else {}
+        ),
+        **(
+            {"scip_guard_message": stats.scip_guard_message}
+            if getattr(stats, "scip_guard_message", None)
+            else {}
+        ),
         # Princípio VI: a fase histórica degrada (unavailable/partial/empty) sem
         # interromper a indexação estrutural
         "git_history_status": stats.git_history_status,
@@ -2061,7 +2267,11 @@ def _trim_background_reindex_log(log_path: Path) -> None:
 
 
 def _spawn_index_subprocess(
-    workspace_path: Path, paths: Optional[list[str]], full: bool
+    workspace_path: Path,
+    paths: Optional[list[str]],
+    full: bool,
+    *,
+    allow_scip_downgrade: bool = False,
 ) -> dict:
     """
     Inicia uma indexação em subprocesso separado (`codesteer_atlas.indexer` CLI),
@@ -2097,6 +2307,8 @@ def _spawn_index_subprocess(
     ]
     if full:
         cmd.append("--full")
+    if allow_scip_downgrade:
+        cmd.append("--allow-scip-downgrade")
     for p in paths or []:
         cmd.extend(["--paths", p])
 
@@ -2180,6 +2392,12 @@ def _spawn_background_reindex() -> None:
 
     needs_full = _index_needs_full_conversion()
     if not needs_full:
+        if should_skip_background_reindex(INDEX_DIR_PATH, BACKGROUND_REINDEX_MIN_INTERVAL_S):
+            print(
+                "[atlas] Reindex automático pulado — disparo recente por outra sessão.",
+                file=sys.stderr,
+            )
+            return
         try:
             manifest = storage.get_manifest()
             indexed_at = datetime.fromisoformat(manifest.last_indexed_at)
@@ -2218,7 +2436,9 @@ def _spawn_background_reindex() -> None:
 
     result = _spawn_index_subprocess(workspace_path, paths=None, full=needs_full)
 
-    if result["status"] == "error":
+    if result["status"] == "started":
+        record_background_reindex(INDEX_DIR_PATH)
+    elif result["status"] == "error":
         print(
             f"[atlas] Erro ao iniciar reindex automático em background: {result['error']}",
             file=sys.stderr,
@@ -2286,15 +2506,21 @@ def main():
     # O FastMCP capturará a stream stdout limpa para estabelecer o protocolo stdio JSON-RPC
     sys.stdout = original_stdout
 
-    # Dispara reindex incremental em background (processo separado), sem bloquear
-    # o startup do MCP nem competir pelo GIL com o event loop [GA-XX]
-    _spawn_background_reindex()
+    # Registra a sessão ativa apenas em runtime (nunca no import do módulo).
+    register_session(INDEX_DIR_PATH)
+    atexit.register(unregister_session, INDEX_DIR_PATH)
+    try:
+        # Dispara reindex incremental em background (processo separado), sem bloquear
+        # o startup do MCP nem competir pelo GIL com o event loop [GA-XX]
+        _spawn_background_reindex()
 
-    # Watcher de workspace (§3.1): no-op sem ATLAS_WATCH=1
-    _start_watcher()
+        # Watcher de workspace (§3.1): no-op sem ATLAS_WATCH=1
+        _start_watcher()
 
-    # Roda o servidor MCP stdio de forma síncrona
-    app.run()
+        # Roda o servidor MCP stdio de forma síncrona
+        app.run()
+    finally:
+        unregister_session(INDEX_DIR_PATH)
 
 
 if __name__ == "__main__":

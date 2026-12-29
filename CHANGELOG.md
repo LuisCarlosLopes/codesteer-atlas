@@ -7,6 +7,86 @@ projeto adota [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-12-29
+
+Análise estática ampliada (AST em +8 linguagens, aliases JS/TS, barrels,
+monorepos e `FrameworkResolvers`), proteção `scip-guard`, diagnóstico de corpus
+`atlas-census`, ranking por segmentos e PPR estrutural opt-in (medidos no
+golden set), segurança de contexto (redação de segredos, `drift`, esqueletização
+e fronteiras polimórficas) e coordenação leve multi-sessão com detecção de
+working tree sujo. O kernel nativo Rust/PyO3 (item 2.4.8) permanece condicional
+e fora do escopo da v4.0 (o Tree-sitter C nativo não é o gargalo atual).
+
+### Added
+
+- Legenda e traçado dedicados (`framework_heuristic`, traço-ponto) para arestas
+  heurísticas de framework no visualizador offline `graph.html` (`viewer.py`).
+
+- Coordenação multi-sessão, `pending_files` e detecção de working tree sujo:
+  novo módulo `session_cache.py` (`MtimeJsonCache`, `is_pid_alive` multiplataforma
+  com `OpenProcess` no Windows, registro `.sessions.json` com `filelock`, debounce
+  cross-processo `.reindex.last` e `get_dirty_indexed_files` via
+  `git status --porcelain --untracked-files=no -z`), rastreamento de
+  `pending_files` em `watcher.py` (com registro ativo por `index_dir`) e novos
+  campos em `atlas_status` (`stale_reasons`, `pending_files_count`,
+  `pending_files` capado em 20 e `active_sessions`).
+- **`scip-guard`** (`scip_guard.py`, `ATLAS_SCIP_GUARD="protect"|"strict"`,
+  `ATLAS_ALLOW_SCIP_DOWNGRADE`, `--allow-scip-downgrade`): protege cobertura SCIP
+  prévia (`calls` com `origin="scip"`) contra downgrade silencioso quando a
+  indexação atual roda com `ATLAS_SCIP` desligada ou falha (`toolchain_missing`,
+  `timeout`, `parse_failed`, `edges == 0`). Em `protect` preserva arestas cujos
+  extremos ainda existem no grafo; em `strict` preserva e bloqueia com erro
+  acionável (`ScipDowngradeError`, exit `1` no CLI). Exposto em `IndexStats` e
+  `atlas_status.scip_guard` quando presente em `graph.json`.
+- **CLI `atlas-census`** (`census.py`, registrado em `[project.scripts]`):
+  classifica o corpus por linguagem e tier de resolução (`treesitter`, `none`,
+  `scip_capable`), detecta ruído com heurísticas lineares O(N) (fixtures, código
+  gerado, bundles minificados e arquivos grandes/oversized) e gera/atualiza
+  `.atlasignore` de forma idempotente (`--json`, `--suggest-ignore`,
+  `--write-atlasignore`, `--dry-run`).
+
+- **Reordenação lexical por segmentos de identificador e `project_tokens`** (`ranking.py`,
+  `ATLAS_RERANK_SEGMENTS`, default `"0"`): decompõe `camelCase`, `PascalCase`, `snake_case`,
+  `kebab-case`, `dot.notation`, caminhos e acrônimos (`HTTPServer` → `["http", "server"]`),
+  constrói vocabulário determinístico de segmentos (`build_name_segment_vocab`) e desvaloriza
+  tokens do nome do repositório derivados de `manifest.repos_indexed` com cache por `mtime`/tamanho
+  (`extract_project_name_tokens`, com fallback quando a query só contém tokens do projeto).
+- **Random-Walk-with-Restart / Personalized PageRank no braço estrutural** (`structural.py`,
+  `ATLAS_STRUCTURAL_MODE`, valores `"spreading"` | `"ppr"`, default `"spreading"`):
+  `personalized_pagerank` respeita `is_noise_hub` (tratando hubs de ruído e nós dangling por
+  teleporte às sementes) e `STRUCTURAL_MAX_NEIGHBORS_PER_NODE`, com parada por variação L1
+  `< STRUCTURAL_PPR_TOLERANCE`. Defaults `"0"` e `"spreading"` mantidos pelo Princípio III da
+  Constitution (medição em índice limpo de 2.583 chunks, `tests/eval/golden_queries.yaml`):
+  - Baseline v3 (`segments=0`, `structural=off`): MRR `0.4165`, Recall@5 `0.6071`
+    (`cross_file` `0.0400`/`0.2000`, `exact_symbol` `0.7000`/`1.0000`,
+    `natural` `0.0764`/`0.1250`, `partial_identifier` `0.7438`/`1.0000`).
+  - `ATLAS_RERANK_SEGMENTS=1` (`structural=off`): MRR `0.4197` (`+0.0032`), Recall@5 `0.5714`
+    (`-0.0357`); regrediu `cross_file` Recall@5 (`0.2000` → `0.0000`).
+  - `ATLAS_STRUCTURAL_MODE=spreading` (`--structural`): MRR `0.4405` (`+0.0240`), Recall@5 `0.6071`.
+  - `ATLAS_STRUCTURAL_MODE=ppr` (`--structural`): MRR `0.4260` (`-0.0145` vs `spreading`),
+    Recall@5 `0.6071`; melhorou `partial_identifier` (`+0.0104`), mas regrediu `natural`
+    (`0.1375` → `0.0764`) e latência (`31.31` → `48.15 ms`).
+  - Combinado (`segments=1`, `ppr`, `--structural`): MRR `0.4305` (`+0.0140` vs baseline),
+    Recall@5 `0.6071`.
+- Suporte AST por símbolo para mais 8 linguagens (`rust`, `php`, `ruby`, `c`,
+  `cpp`, `kotlin`, `swift`, `scala`), com escopo hierárquico (`Parent.child`)
+  e extração local de `#include "..."` em C/C++ (tier `treesitter`).
+- Resolução avançada de imports JS/TS em `graph.py`: leitura de `tsconfig.json`
+  e `jsconfig.json` (JSONC com comentários e trailing commas, `extends` local
+  com proteção contra path traversal e ciclos), `baseUrl`/`paths` com wildcards,
+  pacotes de monorepo (`package.json` `workspaces` e `pnpm-workspace.yaml`) e
+  cadeias de barrels/re-exports limitadas à profundidade 3 sem ciclos.
+- Sistema plugável `FrameworkResolvers` (`frameworks.py`) para Next.js/React App
+  Router, NestJS, FastAPI, Django e Spring, emitindo arestas com
+  `origin="framework_heuristic"`, métricas `metrics.frameworks_detected` e
+  degradação isolada por resolver em `stderr`.
+- Segurança de contexto e expansão adaptativa em `atlas_expand` e `atlas_context`:
+  novo módulo puro `expand_helpers.py` com redação determinística de segredos
+  (`[REDACTED_SECRET]`, warning `secrets_redacted`), sinalização estruturada de
+  `drift` em `file_changed`, esqueletização adaptativa e janelamento por
+  `focus_lines` para funções/métodos longos (`ATLAS_EXPAND_SKELETON`, continuação
+  `:0:raw`), e seção opcional `polymorphic_boundaries` em `atlas_context`.
+
 ### Fixed
 
 - O tokenizer embarcado preserva seus bytes no checkout Windows, evitando que

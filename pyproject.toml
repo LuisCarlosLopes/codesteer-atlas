@@ -1,6 +1,6 @@
 [project]
 name = "codesteer-atlas"
-version = "3.0.0"
+version = "4.0.0"
 description = "Servidor MCP local para busca semântica em bases de código usando LanceDB e Tree-sitter"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
@@ -41,6 +41,7 @@ indexer = "codesteer_atlas.indexer:cli"
 server = "codesteer_atlas.server:main"
 atlas-index = "codesteer_atlas.indexer:cli"
 atlas-serve = "codesteer_atlas.server:main"
+atlas-census = "codesteer_atlas.census:cli"
 
 [build-system]
 requires = ["hatchling"]

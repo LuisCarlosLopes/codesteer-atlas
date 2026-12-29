@@ -103,10 +103,20 @@ def encode_expand_ref(*, repo: str, chunk_id: str, file_hash: str) -> str:
 
 
 def decode_expand_ref(ref: str) -> Optional[dict]:
-    continuation = re.fullmatch(r"([0-9a-f]{16}):([0-9a-f]{64}):([0-9]{1,12})", ref)
+    continuation = re.fullmatch(
+        r"([0-9a-f]{16}):([0-9a-f]{64}):([0-9]{1,12})(?::(raw))?",
+        ref,
+    )
     if continuation:
-        return {"repo": None, "chunk_id": continuation[1],
-                "file_hash": continuation[2], "offset": int(continuation[3])}
+        decoded: dict[str, Any] = {
+            "repo": None,
+            "chunk_id": continuation[1],
+            "file_hash": continuation[2],
+            "offset": int(continuation[3]),
+        }
+        if continuation[4] == "raw":
+            decoded["raw"] = True
+        return decoded
     if re.fullmatch(r"[0-9a-f]{16}", ref):
         return {"repo": None, "chunk_id": ref, "file_hash": None}
     try:

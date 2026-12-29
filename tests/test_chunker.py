@@ -716,3 +716,313 @@ def test_extract_package_declaration_retorna_none_fora_da_familia(tmp_path, file
 
 def test_extract_package_declaration_em_arquivo_ausente_nao_levanta(tmp_path):
     assert ASTChunker().extract_package_declaration(tmp_path / "sumiu.java") is None
+
+
+# --- v4.0: AST por símbolo para +8 linguagens e #include local em C/C++ ---------
+
+
+def test_chunk_rust_file_extrai_tipos_impls_mod_e_funcoes(tmp_path):
+    source = """
+pub struct User {
+    name: String,
+}
+pub enum Role {
+    Admin,
+}
+pub trait Greet {
+    fn greet(&self) -> String;
+}
+impl User {
+    pub fn new(name: String) -> Self {
+        Self { name }
+    }
+}
+impl<T> Box<T> {
+    pub fn wrap(value: T) -> Self { todo!() }
+}
+impl Greet for User {
+    fn greet(&self) -> String {
+        self.name.clone()
+    }
+}
+pub mod helpers {
+    pub fn format_name() {}
+}
+mod external_only;
+pub fn top_level() {}
+"""
+    target = tmp_path / "user.rs"
+    target.write_text(source, encoding="utf-8")
+
+    chunks = ASTChunker().chunk_file(target, repo_name="repo")
+    by_name = {chunk.scope_name: chunk.scope_type for chunk in chunks}
+
+    assert by_name["User"] == "class"
+    assert by_name["Role"] == "class"
+    assert by_name["Greet"] == "class"
+    assert by_name["Greet.greet"] == "method"
+    assert by_name["User.new"] == "method"
+    assert by_name["User.greet"] == "method"
+    assert by_name["Box.wrap"] == "method"
+    assert by_name["helpers"] == "module"
+    assert by_name["helpers.format_name"] == "method"
+    assert by_name["top_level"] == "function"
+    assert "external_only" not in by_name
+    assert "anonymous" not in by_name
+
+
+def test_chunk_php_file_extrai_classes_interfaces_traits_enums_e_metodos(tmp_path):
+    source = """<?php
+namespace App\\Models;
+interface Speakable {
+    public function speak(): string;
+}
+trait Loggable {
+    public function log($msg): void {}
+}
+enum Status: string {
+    case Active = 'active';
+}
+class User implements Speakable {
+    public function speak(): string { return 'hi'; }
+    public static function create(): self { return new self(); }
+}
+function top_fn($x) { return $x; }
+"""
+    target = tmp_path / "User.php"
+    target.write_text(source, encoding="utf-8")
+
+    chunks = ASTChunker().chunk_file(target, repo_name="repo")
+    by_name = {chunk.scope_name: chunk.scope_type for chunk in chunks}
+
+    assert by_name["Speakable"] == "class"
+    assert by_name["Speakable.speak"] == "method"
+    assert by_name["Loggable"] == "class"
+    assert by_name["Loggable.log"] == "method"
+    assert by_name["Status"] == "class"
+    assert by_name["User"] == "class"
+    assert by_name["User.speak"] == "method"
+    assert by_name["User.create"] == "method"
+    assert by_name["top_fn"] == "function"
+    assert "anonymous" not in by_name
+
+
+def test_chunk_ruby_file_extrai_modulos_classes_metodos_e_singleton(tmp_path):
+    source = """
+module Billing
+  class Invoice
+    def total
+      0
+    end
+    def self.build
+      new
+    end
+  end
+  def mod_helper
+    1
+  end
+end
+def top_level
+  2
+end
+"""
+    target = tmp_path / "invoice.rb"
+    target.write_text(source, encoding="utf-8")
+
+    chunks = ASTChunker().chunk_file(target, repo_name="repo")
+    by_name = {chunk.scope_name: chunk.scope_type for chunk in chunks}
+
+    assert by_name["Billing"] == "module"
+    assert by_name["Billing.Invoice"] == "class"
+    assert by_name["Billing.Invoice.total"] == "method"
+    assert by_name["Billing.Invoice.self.build"] == "method"
+    assert by_name["Billing.mod_helper"] == "method"
+    assert by_name["top_level"] == "function"
+    assert "anonymous" not in by_name
+
+
+def test_chunk_c_file_extrai_structs_enums_typedefs_e_funcoes_com_ponteiros(tmp_path):
+    source = """
+#include "local.h"
+#include <stdio.h>
+struct Point {
+    int x;
+    int y;
+};
+struct Forward;
+enum Color { RED, GREEN };
+typedef struct {
+    int id;
+} Item;
+int add(int a, int b) {
+    struct Point p = {a, b};
+    return p.x + p.y;
+}
+static void *alloc_buf(size_t n) {
+    return 0;
+}
+void (*get_cb(void))(int) {
+    return 0;
+}
+"""
+    target = tmp_path / "geom.c"
+    target.write_text(source, encoding="utf-8")
+
+    chunker = ASTChunker()
+    chunks = chunker.chunk_file(target, repo_name="repo")
+    by_name = {chunk.scope_name: chunk.scope_type for chunk in chunks}
+
+    assert by_name["Point"] == "class"
+    assert by_name["Color"] == "class"
+    assert by_name["Item"] == "class"
+    assert by_name["add"] == "function"
+    assert by_name["alloc_buf"] == "function"
+    assert by_name["get_cb"] == "function"
+    assert "Forward" not in by_name
+    assert "anonymous" not in by_name
+    assert chunker.extract_imports(target) == ["local.h"]
+
+
+def test_chunk_cpp_file_extrai_namespaces_classes_metodos_qualificados_e_refs(tmp_path):
+    source = """
+#include "service.hpp"
+#include <vector>
+namespace app {
+struct Vec {
+    int x;
+};
+class Service {
+public:
+    Service() {}
+    ~Service() {}
+    void run() {}
+    int *get_ptr() { return nullptr; }
+};
+void Service::external_method() {}
+int &get_ref(int &x) { return x; }
+}
+"""
+    target = tmp_path / "service.cpp"
+    target.write_text(source, encoding="utf-8")
+
+    chunker = ASTChunker()
+    chunks = chunker.chunk_file(target, repo_name="repo")
+    by_name = {chunk.scope_name: chunk.scope_type for chunk in chunks}
+
+    assert by_name["app"] == "module"
+    assert by_name["app.Vec"] == "class"
+    assert by_name["app.Service"] == "class"
+    assert by_name["app.Service.Service"] == "method"
+    assert by_name["app.Service.~Service"] == "method"
+    assert by_name["app.Service.run"] == "method"
+    assert by_name["app.Service.get_ptr"] == "method"
+    assert by_name["app.Service::external_method"] == "function"
+    assert by_name["app.get_ref"] == "method"
+    assert "anonymous" not in by_name
+    assert chunker.extract_imports(target) == ["service.hpp"]
+
+
+def test_chunk_kotlin_file_extrai_classes_objects_companion_e_construtores(tmp_path):
+    source = """
+package com.example.app
+interface Repo {
+    fun find(id: String): String?
+}
+object Config {
+    fun load() {}
+}
+class UserService(val repo: Repo) {
+    constructor(name: String) : this(error(name))
+    fun getUser(id: String) = repo.find(id)
+    companion object {
+        fun default() = Config
+    }
+}
+fun topLevel() {}
+"""
+    target = tmp_path / "UserService.kt"
+    target.write_text(source, encoding="utf-8")
+
+    chunks = ASTChunker().chunk_file(target, repo_name="repo")
+    by_name = {chunk.scope_name: chunk.scope_type for chunk in chunks}
+
+    assert by_name["Repo"] == "class"
+    assert by_name["Repo.find"] == "method"
+    assert by_name["Config"] == "class"
+    assert by_name["Config.load"] == "method"
+    assert by_name["UserService"] == "class"
+    assert by_name["UserService.constructor"] == "method"
+    assert by_name["UserService.getUser"] == "method"
+    assert by_name["UserService.Companion.default"] == "method"
+    assert by_name["topLevel"] == "function"
+    assert "anonymous" not in by_name
+
+
+def test_chunk_swift_file_extrai_protocolos_structs_classes_extensions_e_inits(tmp_path):
+    source = """
+protocol Drawable {
+    func draw()
+}
+struct Point {
+    var x: Int
+    func norm() -> Int { x }
+}
+class Canvas {
+    init() {}
+    func render() {}
+    deinit {}
+}
+extension Canvas {
+    func clear() {}
+}
+func topFunc() {}
+"""
+    target = tmp_path / "Canvas.swift"
+    target.write_text(source, encoding="utf-8")
+
+    chunks = ASTChunker().chunk_file(target, repo_name="repo")
+    by_name = {chunk.scope_name: chunk.scope_type for chunk in chunks}
+
+    assert by_name["Drawable"] == "class"
+    assert by_name["Drawable.draw"] == "method"
+    assert by_name["Point"] == "class"
+    assert by_name["Point.norm"] == "method"
+    assert by_name["Canvas"] == "class"
+    assert by_name["Canvas.init"] == "method"
+    assert by_name["Canvas.render"] == "method"
+    assert by_name["Canvas.deinit"] == "method"
+    assert by_name["Canvas.clear"] == "method"
+    assert by_name["topFunc"] == "function"
+    assert "anonymous" not in by_name
+
+
+def test_chunk_scala_file_extrai_traits_objects_classes_enums_e_metodos(tmp_path):
+    source = """
+package com.example
+trait Greeter {
+  def greet(name: String): String
+}
+object Main {
+  def run(): Unit = {}
+}
+class Person(val name: String) extends Greeter {
+  def greet(other: String): String = s"hi $other"
+}
+enum Color {
+  case Red, Green
+}
+"""
+    target = tmp_path / "Main.scala"
+    target.write_text(source, encoding="utf-8")
+
+    chunks = ASTChunker().chunk_file(target, repo_name="repo")
+    by_name = {chunk.scope_name: chunk.scope_type for chunk in chunks}
+
+    assert by_name["Greeter"] == "class"
+    assert by_name["Greeter.greet"] == "method"
+    assert by_name["Main"] == "class"
+    assert by_name["Main.run"] == "method"
+    assert by_name["Person"] == "class"
+    assert by_name["Person.greet"] == "method"
+    assert by_name["Color"] == "class"
+    assert "anonymous" not in by_name

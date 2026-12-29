@@ -62,6 +62,8 @@ _IMPORT_NODE_KINDS: dict[str, set[str]] = {
     "swift": {"import_declaration"},
     "scala": {"import_declaration"},
     "elixir": {"call"},
+    "c": {"preproc_include"},
+    "cpp": {"preproc_include"},
 }
 
 # Linguagens sem nó de import dedicado: aceita só o `call` cuja chamada é uma diretiva.
@@ -392,14 +394,105 @@ class ASTChunker:
 
     def _extract_symbol_name(self, node, source_text: str) -> str:
         """Extrai o nome do símbolo a partir de nós identificadores do Tree-sitter."""
-        # Procura por nós filhos do tipo identifier para nomear o símbolo
-        # Na API tree-sitter v0.25+, tudo são métodos.
         source_bytes = source_text.encode("utf-8")
         for i in range(node.child_count()):
             child = node.child(i)
-            if child.kind() in ("identifier", "property_identifier", "field_identifier"):
-                return source_bytes[child.start_byte():child.end_byte()].decode("utf-8", errors="ignore")
+            if child.kind() in (
+                "identifier",
+                "property_identifier",
+                "field_identifier",
+                "type_identifier",
+                "simple_identifier",
+                "name",
+                "namespace_identifier",
+                "constant",
+                "scope_resolution",
+                "qualified_identifier",
+                "destructor_name",
+                "operator_name",
+            ):
+                return self._decode_node(child, source_bytes)
         return "anonymous"
+
+    def _extract_c_declarator_name(self, node, source_bytes: bytes) -> Optional[str]:
+        """Desce por declarators C/C++ (pointer/reference/parenthesized/function) até o nome."""
+        kind = node.kind()
+        if kind in (
+            "identifier",
+            "field_identifier",
+            "qualified_identifier",
+            "destructor_name",
+            "operator_name",
+        ):
+            return self._decode_node(node, source_bytes)
+        for i in range(node.child_count()):
+            child = node.child(i)
+            if child.kind() in (
+                "function_declarator",
+                "pointer_declarator",
+                "reference_declarator",
+                "parenthesized_declarator",
+                "identifier",
+                "field_identifier",
+                "qualified_identifier",
+                "destructor_name",
+                "operator_name",
+            ):
+                found = self._extract_c_declarator_name(child, source_bytes)
+                if found:
+                    return found
+        return None
+
+    def _extract_rust_type_name(self, node, source_bytes: bytes) -> Optional[str]:
+        """Extrai o nome base de um alvo de `impl` em Rust (desembrulha generic_type)."""
+        kind = node.kind()
+        if kind in ("type_identifier", "scoped_type_identifier", "identifier"):
+            return self._decode_node(node, source_bytes)
+        if kind == "generic_type":
+            for i in range(node.child_count()):
+                child = node.child(i)
+                if child.kind() in ("type_identifier", "scoped_type_identifier"):
+                    return self._decode_node(child, source_bytes)
+        return None
+
+    def _extract_rust_impl_target(self, node, source_bytes: bytes) -> Optional[str]:
+        """Retorna o tipo alvo de `impl Foo` ou `impl Trait for Foo`."""
+        saw_for = False
+        first_type: Optional[str] = None
+        for i in range(node.child_count()):
+            child = node.child(i)
+            kind = child.kind()
+            if kind == "for":
+                saw_for = True
+                continue
+            if kind in ("type_identifier", "generic_type", "scoped_type_identifier"):
+                name = self._extract_rust_type_name(child, source_bytes)
+                if name:
+                    if saw_for:
+                        return name
+                    if first_type is None:
+                        first_type = name
+        return first_type
+
+    def _has_child_kind(self, node, kinds: set[str]) -> bool:
+        return any(node.child(i).kind() in kinds for i in range(node.child_count()))
+
+    def _extract_last_child_text(self, node, kind: str, source_bytes: bytes) -> Optional[str]:
+        result: Optional[str] = None
+        for i in range(node.child_count()):
+            child = node.child(i)
+            if child.kind() == kind:
+                result = self._decode_node(child, source_bytes)
+        return result
+
+    def _extract_swift_extension_target(self, node, source_bytes: bytes) -> Optional[str]:
+        for i in range(node.child_count()):
+            child = node.child(i)
+            if child.kind() == "type_identifier":
+                return self._decode_node(child, source_bytes)
+            if child.kind() == "user_type":
+                return self._extract_symbol_name(child, source_bytes.decode("utf-8", errors="ignore"))
+        return None
 
     def _walk_tree(
         self,
@@ -421,82 +514,219 @@ class ASTChunker:
         is_symbol = False
         scope_type = ""
         current_scope = parent_scope
+        source_bytes: Optional[bytes] = None
+
+        def _join_scope(name: str) -> str:
+            return f"{parent_scope}.{name}" if parent_scope else name
 
         # Mapeamento de nós de interesse dependendo da linguagem
         if language == "python":
             if node_type == "class_definition":
                 is_symbol = True
                 scope_type = "class"
-                name = self._extract_symbol_name(node, source_text)
-                current_scope = f"{parent_scope}.{name}" if parent_scope else name
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
             elif node_type == "function_definition":
                 is_symbol = True
                 # Se estiver dentro de uma classe, é um método
                 scope_type = "method" if parent_scope else "function"
-                name = self._extract_symbol_name(node, source_text)
-                current_scope = f"{parent_scope}.{name}" if parent_scope else name
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
 
         elif language in ("javascript", "typescript"):
             if node_type in ("class_declaration",):
                 is_symbol = True
                 scope_type = "class"
-                name = self._extract_symbol_name(node, source_text)
-                current_scope = f"{parent_scope}.{name}" if parent_scope else name
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
             elif node_type in ("function_declaration",):
                 is_symbol = True
                 scope_type = "function"
-                name = self._extract_symbol_name(node, source_text)
-                current_scope = f"{parent_scope}.{name}" if parent_scope else name
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
             elif node_type in ("method_definition",):
                 is_symbol = True
                 scope_type = "method"
-                name = self._extract_symbol_name(node, source_text)
-                current_scope = f"{parent_scope}.{name}" if parent_scope else name
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
 
         elif language == "go":
             if node_type == "type_declaration":
                 is_symbol = True
                 scope_type = "class"  # Structs/Interfaces são mapeadas para classes
-                name = self._extract_symbol_name(node, source_text)
-                current_scope = f"{parent_scope}.{name}" if parent_scope else name
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
             elif node_type == "function_declaration":
                 is_symbol = True
                 scope_type = "function"
-                name = self._extract_symbol_name(node, source_text)
-                current_scope = f"{parent_scope}.{name}" if parent_scope else name
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
             elif node_type == "method_declaration":
                 is_symbol = True
                 scope_type = "method"
-                name = self._extract_symbol_name(node, source_text)
-                current_scope = f"{parent_scope}.{name}" if parent_scope else name
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
 
         elif language == "csharp":
             if node_type in ("class_declaration", "interface_declaration", "struct_declaration", "record_declaration"):
                 is_symbol = True
                 scope_type = "class"
-                name = self._extract_symbol_name(node, source_text)
-                current_scope = f"{parent_scope}.{name}" if parent_scope else name
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
             elif node_type in ("method_declaration", "constructor_declaration", "destructor_declaration"):
                 is_symbol = True
                 scope_type = "method" if parent_scope else "function"
-                name = self._extract_symbol_name(node, source_text)
-                current_scope = f"{parent_scope}.{name}" if parent_scope else name
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
 
         elif language == "java":
             if node_type in ("class_declaration", "interface_declaration", "enum_declaration", "record_declaration"):
                 is_symbol = True
                 scope_type = "class"
-                name = self._extract_symbol_name(node, source_text)
-                current_scope = f"{parent_scope}.{name}" if parent_scope else name
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
             elif node_type in ("method_declaration", "constructor_declaration"):
                 is_symbol = True
                 scope_type = "method" if parent_scope else "function"
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
+
+        elif language == "rust":
+            if node_type in ("struct_item", "enum_item", "trait_item"):
+                is_symbol = True
+                scope_type = "class"
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
+            elif node_type == "mod_item" and self._has_child_kind(node, {"declaration_list"}):
+                is_symbol = True
+                scope_type = "module"
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
+            elif node_type == "impl_item":
+                # Empurra o tipo alvo sem emitir chunk duplicado com o struct/enum
+                source_bytes = source_text.encode("utf-8")
+                target_name = self._extract_rust_impl_target(node, source_bytes)
+                if target_name:
+                    current_scope = _join_scope(target_name)
+            elif node_type in ("function_item", "function_signature_item"):
+                is_symbol = True
+                scope_type = "method" if parent_scope else "function"
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
+
+        elif language == "php":
+            if node_type in (
+                "class_declaration",
+                "interface_declaration",
+                "trait_declaration",
+                "enum_declaration",
+            ):
+                is_symbol = True
+                scope_type = "class"
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
+            elif node_type in ("method_declaration", "function_definition"):
+                is_symbol = True
+                scope_type = "method" if parent_scope else "function"
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
+
+        elif language == "ruby":
+            if node_type in ("module", "class"):
+                is_symbol = True
+                scope_type = "module" if node_type == "module" else "class"
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
+            elif node_type == "method":
+                is_symbol = True
+                scope_type = "method" if parent_scope else "function"
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
+            elif node_type == "singleton_method":
+                is_symbol = True
+                scope_type = "method"
                 name = self._extract_symbol_name(node, source_text)
-                current_scope = f"{parent_scope}.{name}" if parent_scope else name
+                if self._has_child_kind(node, {"self"}):
+                    name = f"self.{name}"
+                current_scope = _join_scope(name)
+
+        elif language in ("c", "cpp"):
+            if node_type == "namespace_definition":
+                name = self._extract_symbol_name(node, source_text)
+                if name != "anonymous":
+                    is_symbol = True
+                    scope_type = "module"
+                    current_scope = _join_scope(name)
+            elif node_type in ("class_specifier", "struct_specifier", "enum_specifier", "union_specifier"):
+                # Ignora forward declarations e tipos usados em assinaturas/campos
+                if self._has_child_kind(node, {"field_declaration_list", "enumerator_list"}):
+                    name = self._extract_symbol_name(node, source_text)
+                    if name != "anonymous":
+                        is_symbol = True
+                        scope_type = "class"
+                        current_scope = _join_scope(name)
+            elif node_type == "type_definition":
+                source_bytes = source_text.encode("utf-8")
+                alias = self._extract_last_child_text(node, "type_identifier", source_bytes)
+                if alias:
+                    is_symbol = True
+                    scope_type = "class"
+                    current_scope = _join_scope(alias)
+            elif node_type == "function_definition":
+                source_bytes = source_text.encode("utf-8")
+                name = self._extract_c_declarator_name(node, source_bytes) or "anonymous"
+                is_symbol = True
+                scope_type = "method" if parent_scope and "::" not in name else "function"
+                current_scope = _join_scope(name)
+
+        elif language == "kotlin":
+            if node_type in ("class_declaration", "object_declaration"):
+                is_symbol = True
+                scope_type = "class"
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
+            elif node_type == "companion_object":
+                name = self._extract_symbol_name(node, source_text)
+                if name == "anonymous":
+                    name = "Companion"
+                current_scope = _join_scope(name)
+            elif node_type == "function_declaration":
+                is_symbol = True
+                scope_type = "method" if parent_scope else "function"
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
+            elif node_type == "secondary_constructor":
+                is_symbol = True
+                scope_type = "method"
+                current_scope = _join_scope("constructor")
+
+        elif language == "swift":
+            if node_type == "protocol_declaration":
+                is_symbol = True
+                scope_type = "class"
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
+            elif node_type == "class_declaration":
+                if self._has_child_kind(node, {"extension"}):
+                    # Empurra o tipo estendido sem colidir com o nó da declaração original
+                    source_bytes = source_text.encode("utf-8")
+                    target_name = self._extract_swift_extension_target(node, source_bytes)
+                    if target_name:
+                        current_scope = _join_scope(target_name)
+                else:
+                    is_symbol = True
+                    scope_type = "class"
+                    current_scope = _join_scope(self._extract_symbol_name(node, source_text))
+            elif node_type in ("function_declaration", "protocol_function_declaration"):
+                is_symbol = True
+                scope_type = "method" if parent_scope else "function"
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
+            elif node_type == "init_declaration":
+                is_symbol = True
+                scope_type = "method"
+                current_scope = _join_scope("init")
+            elif node_type == "deinit_declaration":
+                is_symbol = True
+                scope_type = "method"
+                current_scope = _join_scope("deinit")
+
+        elif language == "scala":
+            if node_type in (
+                "class_definition",
+                "trait_definition",
+                "object_definition",
+                "enum_definition",
+            ):
+                is_symbol = True
+                scope_type = "class"
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
+            elif node_type in ("function_definition", "function_declaration"):
+                is_symbol = True
+                scope_type = "method" if parent_scope else "function"
+                current_scope = _join_scope(self._extract_symbol_name(node, source_text))
 
         if is_symbol:
             # Extrai o texto do nó a partir dos bytes (API tree-sitter v0.25+)
-            source_bytes = source_text.encode("utf-8")
+            if source_bytes is None:
+                source_bytes = source_text.encode("utf-8")
             content = source_bytes[node.start_byte():node.end_byte()].decode("utf-8", errors="ignore")
 
             # Linhas são 0-indexed no tree-sitter, convertemos para 1-indexed
@@ -663,6 +893,24 @@ class ASTChunker:
             imports.append(value)
         return imports
 
+    def _extract_c_cpp_imports(self, tree, source_text: str) -> List[str]:
+        """Extrai apenas includes locais (`#include "..."`), ignorando headers de sistema `<...>`."""
+        source_bytes = source_text.encode("utf-8")
+        imports: List[str] = []
+        seen = set()
+        for node in self._collect_nodes_by_kind(tree.root_node(), {"preproc_include"}):
+            for i in range(node.child_count()):
+                child = node.child(i)
+                if child.kind() != "string_literal":
+                    continue
+                raw = self._decode_node(child, source_bytes).strip().strip('"')
+                if not raw or raw in seen:
+                    continue
+                seen.add(raw)
+                imports.append(raw)
+                break
+        return imports
+
     def _extract_generic_imports(self, tree, source_text: str, language: str) -> List[str]:
         """Extrai alvos crus para as linguagens despachadas por `_IMPORT_NODE_KINDS`."""
         source_bytes = source_text.encode("utf-8")
@@ -726,6 +974,8 @@ class ASTChunker:
             return self._extract_python_imports(tree, source_text)
         if language in {"javascript", "typescript"}:
             return self._extract_js_ts_imports(tree, source_text)
+        if language in {"c", "cpp"}:
+            return self._extract_c_cpp_imports(tree, source_text)
         return self._extract_generic_imports(tree, source_text, language)
 
     def extract_package_declaration(self, file_path: Path) -> Optional[str]:

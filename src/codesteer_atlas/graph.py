@@ -6,10 +6,14 @@ import re
 import sys
 import threading
 from collections import deque
+from contextlib import suppress
+from dataclasses import dataclass, field
 from pathlib import Path, PurePath
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from codesteer_atlas.config import (
+    BARREL_MAX_DEPTH,
+    FRAMEWORK_EDGE_ORIGIN,
     GRAPH_AFFECTED_MAX_RESULTS,
     GRAPH_EXPLAIN_MAX_NEIGHBORS_PER_KIND,
     GRAPH_FILENAME,
@@ -18,7 +22,10 @@ from codesteer_atlas.config import (
     GRAPH_TOP_HUBS_LIMIT,
     IGNORE_DIRS,
     IMPORT_RESOLUTION_TIERS,
+    MAX_FILE_SIZE,
+    TSCONFIG_EXTENDS_MAX_DEPTH,
 )
+from codesteer_atlas.frameworks import resolve_framework_edges
 from codesteer_atlas.hub_noise import is_noise_hub as is_noise_hub
 from codesteer_atlas.markdown_links import (
     extract_markdown_link_targets,
@@ -241,25 +248,503 @@ def _resolve_python_import(
     return None
 
 
-def _resolve_js_ts_import(source_path: str, raw_import: str, manifest_files: set[str]) -> Optional[str]:
-    if not raw_import.startswith(("./", "../")):
+_JS_TS_CONFIG_NAMES = ("tsconfig.json", "jsconfig.json")
+_JS_TS_SUFFIXES = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+_JS_TS_INDEX_NAMES = tuple(f"index{ext}" for ext in _JS_TS_SUFFIXES)
+_REEXPORT_RE = re.compile(
+    r"""^\s*export\s+(?:type\s+)?(?:\*(?:\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)?|\{[^}]*\})\s+from\s+["']([^"']+)["']""",
+    re.MULTILINE,
+)
+
+
+@dataclass(frozen=True)
+class JsTsPathConfig:
+    """Configuração de `baseUrl` e `paths` extraída de `tsconfig.json`/`jsconfig.json`."""
+
+    config_dir: str = ""
+    base_url: Optional[str] = None
+    paths: Dict[str, List[str]] = field(default_factory=dict)
+
+
+def _strip_jsonc_comments(text: str) -> str:
+    """Remove comentários `//` e `/* */` fora de strings JSON."""
+    out: List[str] = []
+    i = 0
+    length = len(text)
+    in_string = False
+    while i < length:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < length:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < length:
+            nxt = text[i + 1]
+            if nxt == "/":
+                i += 2
+                while i < length and text[i] != "\n":
+                    i += 1
+                continue
+            if nxt == "*":
+                i += 2
+                while i + 1 < length and not (text[i] == "*" and text[i + 1] == "/"):
+                    i += 1
+                i += 2
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _strip_jsonc_trailing_commas(text: str) -> str:
+    """Remove vírgulas sobrando antes de `}` ou `]` fora de strings JSON."""
+    out: List[str] = []
+    i = 0
+    length = len(text)
+    in_string = False
+    while i < length:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < length:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < length and text[j] in " \t\r\n":
+                j += 1
+            if j < length and text[j] in "}]":
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _parse_jsonc(text: str) -> Optional[dict]:
+    """Faz parse tolerante de JSONC (comentários e trailing commas)."""
+    cleaned = _strip_jsonc_trailing_commas(_strip_jsonc_comments(text))
+    try:
+        data = json.loads(cleaned)
+    except (json.JSONDecodeError, TypeError):
         return None
-    base = posixpath.dirname(source_path)
-    target = posixpath.normpath(posixpath.join(base, raw_import))
-    candidates = [
-        f"{target}.ts",
-        f"{target}.tsx",
-        f"{target}.js",
-        f"{target}.jsx",
-        posixpath.join(target, "index.ts"),
-        posixpath.join(target, "index.tsx"),
-        posixpath.join(target, "index.js"),
-        posixpath.join(target, "index.jsx"),
-    ]
+    return data if isinstance(data, dict) else None
+
+
+def _is_within_root(candidate: Path, root_resolved: Path) -> bool:
+    try:
+        candidate.resolve().relative_to(root_resolved)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _resolve_tsconfig_extends(
+    config_path: Path, extends_ref: str, root_resolved: Path
+) -> Optional[Path]:
+    """Resolve `extends` relativo local com guarda contra path traversal."""
+    if not extends_ref or not extends_ref.startswith(("./", "../")):
+        return None
+    base = (config_path.parent / extends_ref).resolve()
+    candidates = [base] if base.suffix else [base.with_suffix(".json"), base / "tsconfig.json"]
     for candidate in candidates:
+        if not _is_within_root(candidate, root_resolved):
+            return None
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _load_single_jsts_config(
+    config_path: Path,
+    root_resolved: Path,
+    visited: Optional[set[Path]] = None,
+    depth: int = 0,
+) -> Tuple[Optional[str], Dict[str, List[str]]]:
+    """Carrega `(base_url_rel_posix, paths_map_rel_posix)` resolvendo `extends` local."""
+    if depth > TSCONFIG_EXTENDS_MAX_DEPTH:
+        return None, {}
+    resolved = config_path.resolve()
+    if not _is_within_root(resolved, root_resolved) or not resolved.is_file():
+        return None, {}
+    seen = set() if visited is None else set(visited)
+    if resolved in seen:
+        return None, {}
+    seen.add(resolved)
+
+    try:
+        if resolved.stat().st_size > MAX_FILE_SIZE:
+            return None, {}
+        raw = resolved.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None, {}
+
+    data = _parse_jsonc(raw)
+    if not data:
+        return None, {}
+
+    base_url: Optional[str] = None
+    paths: Dict[str, List[str]] = {}
+
+    extends_value = data.get("extends")
+    extends_list: List[str] = []
+    if isinstance(extends_value, str):
+        extends_list = [extends_value]
+    elif isinstance(extends_value, list):
+        extends_list = [item for item in extends_value if isinstance(item, str)]
+
+    for extends_ref in extends_list:
+        parent_path = _resolve_tsconfig_extends(resolved, extends_ref, root_resolved)
+        if parent_path is None:
+            continue
+        p_base, p_paths = _load_single_jsts_config(parent_path, root_resolved, seen, depth + 1)
+        if p_base is not None:
+            base_url = p_base
+        if p_paths:
+            paths.update(p_paths)
+
+    compiler_options = data.get("compilerOptions")
+    if isinstance(compiler_options, dict):
+        config_rel_dir = PurePath(resolved.parent.relative_to(root_resolved)).as_posix()
+        config_rel_dir = "" if config_rel_dir == "." else config_rel_dir
+
+        raw_base_url = compiler_options.get("baseUrl")
+        if isinstance(raw_base_url, str) and raw_base_url.strip():
+            joined = posixpath.normpath(posixpath.join(config_rel_dir, raw_base_url.strip()))
+            base_url = "" if joined == "." else joined
+
+        raw_paths = compiler_options.get("paths")
+        if isinstance(raw_paths, dict):
+            anchor = base_url if base_url is not None else config_rel_dir
+            for pattern, targets in raw_paths.items():
+                if not isinstance(pattern, str) or not isinstance(targets, list):
+                    continue
+                normalized_targets: List[str] = []
+                for target in targets:
+                    if not isinstance(target, str) or not target.strip():
+                        continue
+                    joined = posixpath.normpath(posixpath.join(anchor, target.strip()))
+                    normalized_targets.append(joined)
+                if normalized_targets:
+                    paths[pattern] = normalized_targets
+
+    return base_url, paths
+
+
+def load_js_ts_configs(workspace_root: Optional[Path]) -> Dict[str, JsTsPathConfig]:
+    """Descobre `tsconfig.json`/`jsconfig.json` na raiz e subdiretórios até profundidade 3."""
+    if workspace_root is None:
+        return {}
+    root = Path(workspace_root)
+    if not root.is_dir():
+        return {}
+    root_resolved = root.resolve()
+    configs: Dict[str, JsTsPathConfig] = {}
+
+    for current_dir, dir_names, file_names in os.walk(root_resolved):
+        rel_dir = PurePath(Path(current_dir).relative_to(root_resolved)).as_posix()
+        rel_dir = "" if rel_dir == "." else rel_dir
+        depth = 0 if not rel_dir else rel_dir.count("/") + 1
+        if depth >= _BUILD_MANIFEST_MAX_DEPTH:
+            dir_names[:] = []
+        else:
+            dir_names[:] = [
+                name for name in dir_names if name not in IGNORE_DIRS and not name.startswith(".")
+            ]
+        for name in _JS_TS_CONFIG_NAMES:
+            if name in file_names:
+                base_url, paths = _load_single_jsts_config(
+                    Path(current_dir) / name, root_resolved
+                )
+                if base_url is not None or paths:
+                    configs[rel_dir] = JsTsPathConfig(
+                        config_dir=rel_dir,
+                        base_url=base_url,
+                        paths=paths,
+                    )
+                break
+    return configs
+
+
+def _parse_pnpm_workspace_patterns(raw: str) -> List[str]:
+    """Extrai a lista `packages:` de um `pnpm-workspace.yaml` simples sem dependência extra."""
+    patterns: List[str] = []
+    in_packages = False
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("packages:"):
+            in_packages = True
+            continue
+        if in_packages:
+            if stripped.startswith("-"):
+                item = stripped[1:].strip().strip("\"'")
+                if item and not item.startswith("!"):
+                    patterns.append(item)
+            elif not line.startswith((" ", "\t")):
+                break
+    return patterns
+
+
+def _pick_package_entry(pkg_dir: Path, pkg_data: dict, root_resolved: Path) -> str:
+    """Escolhe o arquivo de entrada preferencial do pacote dentro do workspace."""
+    candidates: List[str] = []
+    exports = pkg_data.get("exports")
+    if isinstance(exports, str):
+        candidates.append(exports)
+    elif isinstance(exports, dict):
+        dot = exports.get(".")
+        if isinstance(dot, str):
+            candidates.append(dot)
+        elif isinstance(dot, dict):
+            for key in ("import", "default", "types", "require"):
+                val = dot.get(key)
+                if isinstance(val, str):
+                    candidates.append(val)
+    for key in ("module", "main", "types"):
+        val = pkg_data.get(key)
+        if isinstance(val, str):
+            candidates.append(val)
+    candidates.extend(
+        ["src/index.ts", "src/index.tsx", "src/index.js", "index.ts", "index.tsx", "index.js"]
+    )
+
+    for rel in candidates:
+        cleaned = rel.strip().lstrip("./")
+        if not cleaned:
+            continue
+        candidate = (pkg_dir / cleaned).resolve()
+        if _is_within_root(candidate, root_resolved) and candidate.is_file():
+            return PurePath(candidate.relative_to(root_resolved)).as_posix()
+    return PurePath(pkg_dir.relative_to(root_resolved)).as_posix()
+
+
+def load_workspace_packages(workspace_root: Optional[Path]) -> Dict[str, str]:
+    """
+    Descobre pacotes de monorepo via `package.json` (`workspaces`) ou `pnpm-workspace.yaml`.
+
+    Retorna `{nome_do_pacote: arquivo_de_entrada_ou_diretorio_posix}` dentro da raiz.
+    """
+    if workspace_root is None:
+        return {}
+    root = Path(workspace_root)
+    if not root.is_dir():
+        return {}
+    root_resolved = root.resolve()
+    patterns: List[str] = []
+
+    pkg_json_path = root_resolved / "package.json"
+    if pkg_json_path.is_file():
+        try:
+            raw = pkg_json_path.read_text(encoding="utf-8", errors="ignore")
+            data = json.loads(raw)
+        except (OSError, json.JSONDecodeError, TypeError):
+            data = None
+        if isinstance(data, dict):
+            ws = data.get("workspaces")
+            if isinstance(ws, list):
+                patterns.extend(p for p in ws if isinstance(p, str) and not p.startswith("!"))
+            elif isinstance(ws, dict) and isinstance(ws.get("packages"), list):
+                patterns.extend(
+                    p for p in ws["packages"] if isinstance(p, str) and not p.startswith("!")
+                )
+
+    pnpm_path = root_resolved / "pnpm-workspace.yaml"
+    if pnpm_path.is_file():
+        with suppress(OSError):
+            patterns.extend(
+                _parse_pnpm_workspace_patterns(
+                    pnpm_path.read_text(encoding="utf-8", errors="ignore")
+                )
+            )
+
+    if not patterns:
+        return {}
+
+    packages: Dict[str, str] = {}
+    for pattern in sorted(set(patterns)):
+        cleaned = pattern.strip().rstrip("/")
+        if not cleaned or cleaned.startswith("/") or ".." in cleaned.split("/"):
+            continue
+        for match in sorted(root_resolved.glob(cleaned)):
+            if not match.is_dir() or not _is_within_root(match, root_resolved):
+                continue
+            member_pkg = match / "package.json"
+            if not member_pkg.is_file():
+                continue
+            try:
+                member_data = json.loads(member_pkg.read_text(encoding="utf-8", errors="ignore"))
+            except (OSError, json.JSONDecodeError, TypeError):
+                continue
+            if not isinstance(member_data, dict):
+                continue
+            name = member_data.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            packages[name.strip()] = _pick_package_entry(match, member_data, root_resolved)
+    return dict(sorted(packages.items()))
+
+
+def _resolve_js_ts_candidates(target: str, manifest_files: set[str]) -> Optional[str]:
+    """Tenta resolver um caminho base POSIX (com ou sem extensão) para um arquivo do manifest."""
+    normalized = posixpath.normpath(target)
+    if normalized in manifest_files:
+        return normalized
+    # Suporta imports ESM em TS (`import "./foo.js"` apontando para `./foo.ts`)
+    stem, ext = posixpath.splitext(normalized)
+    if ext in {".js", ".jsx", ".mjs", ".cjs"}:
+        for alt_ext in (".ts", ".tsx"):
+            alt = f"{stem}{alt_ext}"
+            if alt in manifest_files:
+                return alt
+    for suffix in _JS_TS_SUFFIXES:
+        candidate = f"{normalized}{suffix}"
+        if candidate in manifest_files:
+            return candidate
+    for index_name in _JS_TS_INDEX_NAMES:
+        candidate = posixpath.join(normalized, index_name)
         if candidate in manifest_files:
             return candidate
     return None
+
+
+def _select_jsts_config(
+    source_path: str, js_ts_configs: Dict[str, JsTsPathConfig]
+) -> Optional[JsTsPathConfig]:
+    """Escolhe o `tsconfig`/`jsconfig` mais próximo acima de `source_path`."""
+    if not js_ts_configs:
+        return None
+    cursor = posixpath.dirname(source_path)
+    while True:
+        cfg = js_ts_configs.get(cursor)
+        if cfg is not None:
+            return cfg
+        if not cursor:
+            return None
+        cursor = posixpath.dirname(cursor)
+
+
+def _match_tsconfig_alias(raw_import: str, paths: Dict[str, List[str]]) -> List[str]:
+    """Expande padrões `paths` (exato e wildcard único `*`), mais longo primeiro."""
+    matches: List[str] = []
+    ordered = sorted(paths.items(), key=lambda item: (-len(item[0]), item[0]))
+    for pattern, targets in ordered:
+        if "*" not in pattern:
+            if raw_import == pattern:
+                matches.extend(targets)
+            continue
+        prefix, suffix = pattern.split("*", 1)
+        if raw_import.startswith(prefix) and raw_import.endswith(suffix):
+            end = len(raw_import) - len(suffix) if suffix else len(raw_import)
+            wildcard = raw_import[len(prefix) : end]
+            for target in targets:
+                matches.append(target.replace("*", wildcard))
+    return matches
+
+
+def _resolve_workspace_package_import(
+    raw_import: str, workspace_packages: Dict[str, str], manifest_files: set[str]
+) -> Optional[str]:
+    """Resolve `import "@acme/ui"` ou `import "@acme/ui/Button"` via `workspace_packages`."""
+    if not workspace_packages:
+        return None
+    for pkg_name in sorted(workspace_packages, key=len, reverse=True):
+        if raw_import == pkg_name:
+            entry = workspace_packages[pkg_name]
+            return _resolve_js_ts_candidates(entry, manifest_files)
+        if raw_import.startswith(f"{pkg_name}/"):
+            subpath = raw_import[len(pkg_name) + 1 :]
+            entry = workspace_packages[pkg_name]
+            pkg_dir = (
+                entry
+                if entry not in manifest_files
+                else posixpath.dirname(entry)
+            )
+            bases = [pkg_dir]
+            if posixpath.basename(pkg_dir) == "src":
+                bases.append(posixpath.dirname(pkg_dir))
+            else:
+                bases.append(posixpath.join(pkg_dir, "src"))
+            for base in bases:
+                resolved = _resolve_js_ts_candidates(posixpath.join(base, subpath), manifest_files)
+                if resolved:
+                    return resolved
+    return None
+
+
+def _resolve_js_ts_import(
+    source_path: str,
+    raw_import: str,
+    manifest_files: set[str],
+    js_ts_configs: Optional[Dict[str, JsTsPathConfig]] = None,
+    workspace_packages: Optional[Dict[str, str]] = None,
+) -> Optional[str]:
+    if raw_import.startswith(("./", "../")):
+        base = posixpath.dirname(source_path)
+        target = posixpath.normpath(posixpath.join(base, raw_import))
+        return _resolve_js_ts_candidates(target, manifest_files)
+
+    cfg = _select_jsts_config(source_path, js_ts_configs or {})
+    if cfg is not None:
+        for alias_target in _match_tsconfig_alias(raw_import, cfg.paths):
+            resolved = _resolve_js_ts_candidates(alias_target, manifest_files)
+            if resolved:
+                return resolved
+        if cfg.base_url is not None:
+            candidate = posixpath.join(cfg.base_url, raw_import) if cfg.base_url else raw_import
+            resolved = _resolve_js_ts_candidates(candidate, manifest_files)
+            if resolved:
+                return resolved
+
+    if workspace_packages:
+        return _resolve_workspace_package_import(raw_import, workspace_packages, manifest_files)
+    return None
+
+
+def _extract_js_ts_reexports(workspace_root: Optional[Path], file_path: str) -> List[str]:
+    """Extrai especificadores de `export * from '...'` e `export { ... } from '...'`."""
+    if workspace_root is None:
+        return []
+    try:
+        root_resolved = Path(workspace_root).resolve()
+        candidate = (root_resolved / file_path).resolve()
+        if not _is_within_root(candidate, root_resolved) or not candidate.is_file():
+            return []
+        if candidate.stat().st_size > MAX_FILE_SIZE:
+            return []
+        raw = candidate.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return []
+    seen: set[str] = set()
+    targets: List[str] = []
+    for match in _REEXPORT_RE.finditer(raw):
+        spec = match.group(1).strip()
+        if spec and spec not in seen:
+            seen.add(spec)
+            targets.append(spec)
+    return targets
 
 
 # Só estas duas arestas têm mais de um tier de qualidade possível; a presença do
@@ -280,6 +765,10 @@ class _ImportContext:
         "go_modules",
         "files_by_dir",
         "dirs_by_name",
+        "js_ts_configs",
+        "workspace_packages",
+        "workspace_root",
+        "_reexports_cache",
     )
 
     def __init__(
@@ -288,10 +777,17 @@ class _ImportContext:
         package_roots: List[str],
         files_declares: Dict[str, str],
         go_modules: List[Tuple[str, str]],
+        js_ts_configs: Optional[Dict[str, JsTsPathConfig]] = None,
+        workspace_packages: Optional[Dict[str, str]] = None,
+        workspace_root: Optional[Path] = None,
     ):
         self.manifest_files = manifest_files
         self.package_roots = package_roots
         self.go_modules = go_modules
+        self.js_ts_configs = js_ts_configs or {}
+        self.workspace_packages = workspace_packages or {}
+        self.workspace_root = workspace_root
+        self._reexports_cache: Dict[str, List[str]] = {}
 
         declares_index: Dict[str, List[str]] = {}
         for path, namespace in files_declares.items():
@@ -309,6 +805,30 @@ class _ImportContext:
                 dirs_by_name.setdefault(posixpath.basename(directory), []).append(directory)
         self.dirs_by_name = {key: sorted(value) for key, value in dirs_by_name.items()}
 
+    def reexports_of(self, file_path: str) -> List[str]:
+        if file_path not in self._reexports_cache:
+            self._reexports_cache[file_path] = _extract_js_ts_reexports(
+                self.workspace_root, file_path
+            )
+        return self._reexports_cache[file_path]
+
+
+def _build_import_context(
+    manifest_files: set[str],
+    files_declares: Dict[str, str],
+    workspace_root: Optional[Path] = None,
+) -> _ImportContext:
+    """Constrói `_ImportContext` completo (raízes, Go, TS/JS config e workspaces)."""
+    return _ImportContext(
+        manifest_files=manifest_files,
+        package_roots=infer_package_roots(manifest_files, workspace_root),
+        files_declares=files_declares,
+        go_modules=infer_go_modules(manifest_files, workspace_root),
+        js_ts_configs=load_js_ts_configs(workspace_root),
+        workspace_packages=load_workspace_packages(workspace_root),
+        workspace_root=workspace_root,
+    )
+
 
 def _resolve_python_targets(source_path: str, raw_import: str, ctx: _ImportContext) -> List[str]:
     target = _resolve_python_import(
@@ -318,8 +838,49 @@ def _resolve_python_targets(source_path: str, raw_import: str, ctx: _ImportConte
 
 
 def _resolve_js_ts_targets(source_path: str, raw_import: str, ctx: _ImportContext) -> List[str]:
-    target = _resolve_js_ts_import(source_path, raw_import, ctx.manifest_files)
-    return [target] if target else []
+    initial = _resolve_js_ts_import(
+        source_path,
+        raw_import,
+        ctx.manifest_files,
+        js_ts_configs=ctx.js_ts_configs,
+        workspace_packages=ctx.workspace_packages,
+    )
+    if not initial:
+        return []
+
+    # Inclui o arquivo barrel e segue re-exports até BARREL_MAX_DEPTH sem ciclos
+    resolved_targets: List[str] = []
+    visited: set[str] = {source_path}
+    queue: deque[Tuple[str, int]] = deque([(initial, 0)])
+    while queue:
+        current, depth = queue.popleft()
+        if current in visited:
+            continue
+        visited.add(current)
+        resolved_targets.append(current)
+        if depth >= BARREL_MAX_DEPTH or ctx.workspace_root is None:
+            continue
+        for reexport in ctx.reexports_of(current):
+            nxt = _resolve_js_ts_import(
+                current,
+                reexport,
+                ctx.manifest_files,
+                js_ts_configs=ctx.js_ts_configs,
+                workspace_packages=ctx.workspace_packages,
+            )
+            if nxt and nxt not in visited:
+                queue.append((nxt, depth + 1))
+    return resolved_targets
+
+
+def _resolve_c_cpp_import(source_path: str, raw_import: str, ctx: _ImportContext) -> List[str]:
+    """Resolve `#include "local.h"` relativo ao arquivo ou às raízes de código."""
+    bases = [posixpath.dirname(source_path), *ctx.package_roots, "include"]
+    for base in bases:
+        candidate = posixpath.normpath(posixpath.join(base, raw_import) if base else raw_import)
+        if candidate in ctx.manifest_files and candidate != source_path:
+            return [candidate]
+    return []
 
 
 def _files_in_package_dir(ctx: _ImportContext, directory: str, suffix: str, source_path: str):
@@ -470,6 +1031,11 @@ _IMPORT_RESOLVERS: Dict[str, ImportResolver] = {
     ".php": _resolve_php_import,
     ".rb": _resolve_ruby_import,
     ".swift": _resolve_swift_import,
+    ".c": _resolve_c_cpp_import,
+    ".h": _resolve_c_cpp_import,
+    ".cpp": _resolve_c_cpp_import,
+    ".hpp": _resolve_c_cpp_import,
+    ".cc": _resolve_c_cpp_import,
 }
 
 
@@ -724,6 +1290,7 @@ def _build_empty_graph(manifest) -> dict:
             "node_count": 0,
             "edge_count": 0,
             "top_hubs": [],
+            "frameworks_detected": [],
         },
     }
 
@@ -900,10 +1467,38 @@ def commit_node_id(repo: str, sha: str) -> str:
     return f"{HISTORY_NODE_KIND}:{repo}:{sha}"
 
 
+def _apply_framework_edges(
+    manifest_files: set[str],
+    workspace_root: Optional[Path],
+    nodes: Dict[str, dict],
+    edges: List[dict],
+    edge_keys: set[tuple[str, str, str]],
+) -> List[str]:
+    """Executa FrameworkResolvers e adiciona arestas heurísticas sem duplicar."""
+    try:
+        fw_edges, detected = resolve_framework_edges(manifest_files, workspace_root, nodes)
+    except Exception as exc:
+        print(f"[atlas] Falha ao executar FrameworkResolvers: {exc}", file=sys.stderr)
+        return []
+    for fw_edge in fw_edges:
+        key = (fw_edge.source, fw_edge.target, fw_edge.kind)
+        if fw_edge.source == fw_edge.target or key in edge_keys:
+            continue
+        if fw_edge.source not in nodes or fw_edge.target not in nodes:
+            continue
+        edge_keys.add(key)
+        entry = {"source": fw_edge.source, "target": fw_edge.target, "kind": fw_edge.kind}
+        if fw_edge.origin and fw_edge.kind in _ORIGIN_EDGE_KINDS:
+            entry["origin"] = fw_edge.origin
+        edges.append(entry)
+    return detected
+
+
 def _finalize_graph(
     graph: dict,
     languages: Optional[Iterable[str]] = None,
     files_unresolved: Optional[int] = None,
+    frameworks_detected: Optional[List[str]] = None,
 ) -> dict:
     nodes = {node["id"]: dict(node) for node in graph.get("nodes", [])}
     edges = list(graph.get("edges", []))
@@ -930,12 +1525,19 @@ def _finalize_graph(
         key=lambda item: (-item["degree"], item["id"]),
     )[:GRAPH_TOP_HUBS_LIMIT]
 
+    if frameworks_detected is None:
+        prev_frameworks = (graph.get("metrics") or {}).get("frameworks_detected")
+        resolved_frameworks = sorted(set(prev_frameworks)) if isinstance(prev_frameworks, list) else []
+    else:
+        resolved_frameworks = sorted(set(frameworks_detected))
+
     graph["nodes"] = sorted(nodes.values(), key=lambda node: node["id"])
     graph["edges"] = sorted(edges, key=lambda edge: (edge["source"], edge["target"], edge["kind"]))
     graph["metrics"] = {
         "node_count": len(nodes),
         "edge_count": len(edges),
         "top_hubs": top_hubs,
+        "frameworks_detected": resolved_frameworks,
     }
     # @MindWhy: `origin` não entra em `degree` nem em `top_hubs` — §1.2/§1.3 não podem
     # regredir. O bloco de cobertura é anexado depois das métricas, não dentro delas.
@@ -981,12 +1583,10 @@ def build_and_write(
     rows = storage.get_graph_projection()
     manifest_files = set(manifest.files.keys())
     name_to_paths = _stem_to_paths(manifest)
-    package_roots = infer_package_roots(manifest_files, workspace_root)
-    import_context = _ImportContext(
+    import_context = _build_import_context(
         manifest_files=manifest_files,
-        package_roots=package_roots,
         files_declares=dict(manifest.files_declares),
-        go_modules=infer_go_modules(manifest_files, workspace_root),
+        workspace_root=workspace_root,
     )
     rows_by_file: Dict[str, List[dict]] = {}
     for row in rows:
@@ -1019,10 +1619,19 @@ def build_and_write(
             sections_by_file=sections_by_file,
         )
 
+    frameworks_detected = _apply_framework_edges(
+        manifest_files=manifest_files,
+        workspace_root=workspace_root,
+        nodes=nodes,
+        edges=edges,
+        edge_keys=edge_keys,
+    )
+
     graph = _finalize_graph(
         _build_empty_graph(manifest) | {"nodes": list(nodes.values()), "edges": edges},
         languages=manifest.languages_indexed,
         files_unresolved=count_unresolved_import_files(manifest, import_context),
+        frameworks_detected=frameworks_detected,
     )
     graph_path, metadata = _persist_graph(graph, index_path)
     if return_metadata:
@@ -1063,17 +1672,18 @@ def build_and_write_incremental(
             source_file = edge["source"][len("file:") :]
             if source_file in updated_file_paths:
                 continue
+        # Arestas heurísticas de framework são recalculadas inteiras no incremental
+        if edge.get("origin") == FRAMEWORK_EDGE_ORIGIN:
+            continue
         kept_edges.append(edge)
 
     edge_keys = {(edge["source"], edge["target"], edge["kind"]) for edge in kept_edges}
     manifest_files = set(manifest.files.keys())
     name_to_paths = _stem_to_paths(manifest)
-    package_roots = infer_package_roots(manifest_files, workspace_root)
-    import_context = _ImportContext(
+    import_context = _build_import_context(
         manifest_files=manifest_files,
-        package_roots=package_roots,
         files_declares=dict(manifest.files_declares),
-        go_modules=infer_go_modules(manifest_files, workspace_root),
+        workspace_root=workspace_root,
     )
     rows_by_file = _graph_rows_from_chunks(updated_chunks)
     sections_by_file = _sections_by_file_from_nodes(nodes)
@@ -1099,6 +1709,14 @@ def build_and_write_incremental(
         if edge["source"] in nodes and edge["target"] in nodes
     ]
 
+    frameworks_detected = _apply_framework_edges(
+        manifest_files=manifest_files,
+        workspace_root=workspace_root,
+        nodes=nodes,
+        edges=kept_edges,
+        edge_keys=edge_keys,
+    )
+
     updated_graph = _build_empty_graph(manifest) | {
         "nodes": list(nodes.values()),
         "edges": kept_edges,
@@ -1107,6 +1725,7 @@ def build_and_write_incremental(
         updated_graph,
         languages=manifest.languages_indexed,
         files_unresolved=count_unresolved_import_files(manifest, import_context),
+        frameworks_detected=frameworks_detected,
     )
     _carry_over_scip_block(graph, updated_graph)
     return _persist_graph(updated_graph, index_path)
@@ -1174,7 +1793,7 @@ def _carry_over_scip_block(previous: dict, graph: dict) -> None:
         return
     surviving = sum(1 for edge in graph.get("edges", []) if edge.get("kind") == "calls")
     graph["scip"] = {**scip, "edges": surviving}
-    if scip.get("status") == "ok":
+    if scip.get("status") in {"ok", "preserved_by_guard"} and surviving > 0:
         _promote_scip_languages(graph, scip.get("languages", []))
 
 
@@ -1184,6 +1803,12 @@ def apply_scip_result(
     status: str,
     head_sha: Optional[str],
     languages: Iterable[str],
+    *,
+    preserve_previous_edges: Optional[List[dict]] = None,
+    guard_status: Optional[str] = None,
+    guard_warning: Optional[str] = None,
+    clear_scip: bool = False,
+    preserved_head_sha: Optional[str] = None,
 ) -> tuple[Path, dict]:
     """
     Aplica o resultado da ingestão SCIP ao `graph.json` já persistido (DECISÃO-002).
@@ -1191,13 +1816,54 @@ def apply_scip_result(
     Substitui **apenas** as arestas `kind="calls"`; as demais seguem intactas. Em
     status diferente de `ok` nada é reescrito além do bloco `graph["scip"]`, que
     declara a degradação sem descartar as arestas da ingestão anterior (Princípio VI).
+    Quando `preserve_previous_edges` é fornecido pelo `scip-guard`, restaura apenas
+    arestas `calls` SCIP cujos dois extremos ainda existem no grafo atual.
     """
     # As chaves `_*` são índices de consulta anexados por `load_graph`; ficam fora
     # do que é persistido, e a cópia evita mutar o dict que está no cache.
     graph = {key: value for key, value in load_graph(index_path).items() if not key.startswith("_")}
     previous = graph.get("scip") or {}
 
-    if status == "ok":
+    if preserve_previous_edges is not None:
+        valid_node_ids = {node["id"] for node in graph.get("nodes", [])}
+        surviving = [
+            dict(edge)
+            for edge in preserve_previous_edges
+            if edge.get("kind") == "calls"
+            and edge.get("origin") == "scip"
+            and edge.get("source") in valid_node_ids
+            and edge.get("target") in valid_node_ids
+        ]
+        kept_edges = [edge for edge in graph.get("edges", []) if edge.get("kind") != "calls"]
+        graph["edges"] = kept_edges + surviving
+        preserved_languages = sorted(set(languages or previous.get("languages", [])))
+        scip_block: dict = {
+            "status": status,
+            "head_sha": preserved_head_sha or previous.get("head_sha") or head_sha,
+            "languages": preserved_languages,
+            "edges": len(surviving),
+        }
+        if guard_status:
+            scip_block["guard_status"] = guard_status
+        if guard_warning:
+            scip_block["guard_warning"] = guard_warning
+        graph["scip"] = scip_block
+        if surviving and preserved_languages:
+            _promote_scip_languages(graph, preserved_languages)
+    elif clear_scip:
+        graph["edges"] = [edge for edge in graph.get("edges", []) if edge.get("kind") != "calls"]
+        scip_block = {
+            "status": status,
+            "head_sha": None,
+            "languages": [],
+            "edges": 0,
+        }
+        if guard_status:
+            scip_block["guard_status"] = guard_status
+        if guard_warning:
+            scip_block["guard_warning"] = guard_warning
+        graph["scip"] = scip_block
+    elif status == "ok":
         kept_edges = [edge for edge in graph.get("edges", []) if edge.get("kind") != "calls"]
         graph["edges"] = kept_edges + [dict(edge) for edge in call_edges]
         ingested_languages = sorted(set(languages))
@@ -1209,12 +1875,17 @@ def apply_scip_result(
         }
         _promote_scip_languages(graph, ingested_languages)
     else:
-        graph["scip"] = {
+        scip_block = {
             "status": status,
             "head_sha": previous.get("head_sha"),
             "languages": list(previous.get("languages", [])),
             "edges": int(previous.get("edges", 0)),
         }
+        if guard_status:
+            scip_block["guard_status"] = guard_status
+        if guard_warning:
+            scip_block["guard_warning"] = guard_warning
+        graph["scip"] = scip_block
 
     return _persist_graph(_finalize_graph(graph), index_path)
 
