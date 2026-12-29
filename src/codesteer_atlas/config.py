@@ -497,3 +497,16 @@ def resolve_git_history_window(
             f"A janela histórica aceita de 1 a {GIT_HISTORY_MAX_MONTHS} meses."
         )
     return commits, months
+
+
+# ---------------------------------------------------------------------------
+# v4.0 — Segurança de contexto e expansão adaptativa (item 2.4.5)
+# Bloco mantido ao final do arquivo para reduzir conflitos entre branches.
+# ---------------------------------------------------------------------------
+
+EXPAND_WINDOW_MIN_LINES = 120
+EXPAND_CALLSITE_WINDOW_LINES = 28
+# Ligado por padrão; "0"/"false" desliga esqueletização/janelamento no expand.
+EXPAND_SKELETON_ENV_FLAG = "ATLAS_EXPAND_SKELETON"
+SECRET_REDACTION_MARKER = "[REDACTED_SECRET]"
+CONTEXT_POLYMORPHIC_LIMIT = 8
