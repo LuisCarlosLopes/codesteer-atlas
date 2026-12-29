@@ -9,6 +9,15 @@ projeto adota [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ### Added
 
+- Coordenação multi-sessão, `pending_files` e detecção de working tree sujo:
+  novo módulo `session_cache.py` (`MtimeJsonCache`, `is_pid_alive` multiplataforma
+  com `OpenProcess` no Windows, registro `.sessions.json` com `filelock`, debounce
+  cross-processo `.reindex.last` e `get_dirty_indexed_files` via
+  `git status --porcelain --untracked-files=no -z`), rastreamento de
+  `pending_files` em `watcher.py` (com registro ativo por `index_dir`) e novos
+  campos em `atlas_status` (`stale_reasons`, `pending_files_count`,
+  `pending_files` capado em 20 e `active_sessions`).
+
 - **Reordenação lexical por segmentos de identificador e `project_tokens`** (`ranking.py`,
   `ATLAS_RERANK_SEGMENTS`, default `"0"`): decompõe `camelCase`, `PascalCase`, `snake_case`,
   `kebab-case`, `dot.notation`, caminhos e acrônimos (`HTTPServer` → `["http", "server"]`),

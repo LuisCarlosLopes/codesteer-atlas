@@ -532,3 +532,15 @@ EXPAND_CALLSITE_WINDOW_LINES = 28
 EXPAND_SKELETON_ENV_FLAG = "ATLAS_EXPAND_SKELETON"
 SECRET_REDACTION_MARKER = "[REDACTED_SECRET]"
 CONTEXT_POLYMORPHIC_LIMIT = 8
+
+# ---------------------------------------------------------------------------
+# v4.0 — Coordenação multi-sessão, pending_files e dirty tree (item 2.4.7)
+# Bloco mantido ao final do arquivo para reduzir conflitos entre branches.
+# ---------------------------------------------------------------------------
+
+PENDING_FILES_STATUS_LIMIT = 20
+GIT_DIRTY_TIMEOUT_S = 1.5
+SESSIONS_REGISTRY_FILENAME = ".sessions.json"
+SESSIONS_LOCK_FILENAME = ".sessions.lock"
+SESSION_STALE_TTL_S = 3600
+REINDEX_LAST_TIMESTAMP_FILENAME = ".reindex.last"

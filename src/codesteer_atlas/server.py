@@ -1,4 +1,5 @@
 import argparse
+import atexit
 import hashlib
 import json
 import os
@@ -63,6 +64,7 @@ from codesteer_atlas.config import (  # noqa: E402
     GRAPH_HTML_FILENAME,
     GRAPH_PATH_MAX_HOPS,
     GRAPH_RESPONSE_MAX_CHARS,
+    PENDING_FILES_STATUS_LIMIT,
     RESPONSE_BUDGET_BRIEF0_MAX_TOKENS,
     RESPONSE_BUDGET_BRIEF1_MAX_TOKENS,
     RESPONSE_BUDGET_CONTEXT_COMPACT_MAX_BYTES,
@@ -140,8 +142,21 @@ from codesteer_atlas.semantic import (  # noqa: E402
     semantic_enabled,
     semantic_index_state,
 )
+from codesteer_atlas.session_cache import (  # noqa: E402
+    MtimeJsonCache,
+    count_active_sessions,
+    get_dirty_indexed_files,
+    record_background_reindex,
+    register_session,
+    should_skip_background_reindex,
+    unregister_session,
+)
 from codesteer_atlas.storage import StorageBackend, _version_tuple  # noqa: E402
-from codesteer_atlas.watcher import WATCH_DISABLED, start_watcher_if_enabled  # noqa: E402
+from codesteer_atlas.watcher import (  # noqa: E402
+    WATCH_DISABLED,
+    get_active_pending_files,
+    start_watcher_if_enabled,
+)
 
 # 4. Patch defensivo no SDK do MCP: se um tool handler síncrono demorar o
 # suficiente para o cliente desistir (timeout) e enviar `notifications/cancelled`,
@@ -465,6 +480,9 @@ def _index_workspace_root() -> Path:
     return resolved.parent if resolved.parent != resolved else resolved
 
 
+_GRAPH_JSON_CACHE = MtimeJsonCache()
+
+
 def _read_resolution_coverage(graph_path: Path) -> dict:
     """
     Bloco `resolution_coverage` do grafo (DECISÃO-005).
@@ -476,12 +494,10 @@ def _read_resolution_coverage(graph_path: Path) -> dict:
     unknown = {"status": "unknown", "reason": "index_version_below_2_2_0"}
     if not graph_path.exists():
         return unknown
-    try:
-        with open(graph_path, "r", encoding="utf-8") as f:
-            coverage = json.load(f).get("resolution_coverage")
-    except Exception as e:
-        print(f"[atlas] Falha ao ler resolution_coverage de graph.json: {e}", file=sys.stderr)
+    data = _GRAPH_JSON_CACHE.load_json(graph_path)
+    if data is None:
         return unknown
+    coverage = data.get("resolution_coverage")
     return coverage if isinstance(coverage, dict) else unknown
 
 
@@ -519,7 +535,13 @@ def _observability_status_block() -> dict:
 
 
 def get_status_data(ctx: "Optional[Context]" = None) -> dict:
-    """Função auxiliar para obter os metadados e status de diagnóstico do índice."""
+    """
+    Obtém metadados e status de diagnóstico do índice.
+
+    `pending_files` reúne a união deduplicada dos arquivos pendentes do watcher
+    ativo e dos arquivos indexados com modificações locais no Git, capada em
+    `PENDING_FILES_STATUS_LIMIT`; `pending_files_count` informa o total antes do cap.
+    """
     storage = StorageBackend(index_dir=INDEX_DIR_PATH)
     reindexing = is_reindex_locked(INDEX_DIR_PATH)
     graph_path = storage.index_dir / GRAPH_FILENAME
@@ -538,6 +560,10 @@ def get_status_data(ctx: "Optional[Context]" = None) -> dict:
             "last_indexed_at": None,
             "git_head_sha": None,
             "is_stale": False,
+            "stale_reasons": [],
+            "pending_files_count": 0,
+            "pending_files": [],
+            "active_sessions": 0,
             "languages_indexed": [],
             "reindexing": reindexing,
             "graph_available": False,
@@ -552,13 +578,29 @@ def get_status_data(ctx: "Optional[Context]" = None) -> dict:
 
     try:
         manifest = storage.get_manifest()
+        workspace_root = _index_workspace_root()
 
         # Staleness é calculada a partir do workspace pai do índice resolvido [C],
         # não do CWD do processo (que pode ser arbitrário em clientes MCP).
-        current_git_sha = get_git_head_sha(_index_workspace_root())
-        is_stale = False
-        if current_git_sha and manifest.git_head_sha:
-            is_stale = current_git_sha != manifest.git_head_sha
+        current_git_sha = get_git_head_sha(workspace_root)
+        head_moved = bool(
+            current_git_sha
+            and manifest.git_head_sha
+            and current_git_sha != manifest.git_head_sha
+        )
+        watcher_pending = get_active_pending_files(INDEX_DIR_PATH, limit=None)
+        dirty_files = get_dirty_indexed_files(
+            workspace_root, manifest.files.keys(), limit=None
+        )
+        stale_reasons: list[str] = []
+        if head_moved:
+            stale_reasons.append("head_moved")
+        if watcher_pending:
+            stale_reasons.append("watcher_pending")
+        if dirty_files:
+            stale_reasons.append("working_tree_dirty")
+        combined_pending = sorted(set(watcher_pending) | set(dirty_files))
+        is_stale = bool(stale_reasons)
 
         return {
             "index_exists": True,
@@ -572,6 +614,10 @@ def get_status_data(ctx: "Optional[Context]" = None) -> dict:
             "last_indexed_at": manifest.last_indexed_at,
             "git_head_sha": manifest.git_head_sha,
             "is_stale": is_stale,
+            "stale_reasons": stale_reasons,
+            "pending_files_count": len(combined_pending),
+            "pending_files": combined_pending[:PENDING_FILES_STATUS_LIMIT],
+            "active_sessions": count_active_sessions(INDEX_DIR_PATH),
             "languages_indexed": manifest.languages_indexed,
             "reindexing": reindexing,
             "graph_available": graph_path.exists(),
@@ -589,6 +635,10 @@ def get_status_data(ctx: "Optional[Context]" = None) -> dict:
             "index_exists": True,
             "error": str(e),
             "index_resolution": INDEX_RESOLUTION_SOURCE,
+            "stale_reasons": [],
+            "pending_files_count": 0,
+            "pending_files": [],
+            "active_sessions": count_active_sessions(INDEX_DIR_PATH),
             "reindexing": reindexing,
             "graph_available": False,
             "graph_viewer_path": None,
@@ -2288,6 +2338,12 @@ def _spawn_background_reindex() -> None:
 
     needs_full = _index_needs_full_conversion()
     if not needs_full:
+        if should_skip_background_reindex(INDEX_DIR_PATH, BACKGROUND_REINDEX_MIN_INTERVAL_S):
+            print(
+                "[atlas] Reindex automático pulado — disparo recente por outra sessão.",
+                file=sys.stderr,
+            )
+            return
         try:
             manifest = storage.get_manifest()
             indexed_at = datetime.fromisoformat(manifest.last_indexed_at)
@@ -2326,7 +2382,9 @@ def _spawn_background_reindex() -> None:
 
     result = _spawn_index_subprocess(workspace_path, paths=None, full=needs_full)
 
-    if result["status"] == "error":
+    if result["status"] == "started":
+        record_background_reindex(INDEX_DIR_PATH)
+    elif result["status"] == "error":
         print(
             f"[atlas] Erro ao iniciar reindex automático em background: {result['error']}",
             file=sys.stderr,
@@ -2394,15 +2452,21 @@ def main():
     # O FastMCP capturará a stream stdout limpa para estabelecer o protocolo stdio JSON-RPC
     sys.stdout = original_stdout
 
-    # Dispara reindex incremental em background (processo separado), sem bloquear
-    # o startup do MCP nem competir pelo GIL com o event loop [GA-XX]
-    _spawn_background_reindex()
+    # Registra a sessão ativa apenas em runtime (nunca no import do módulo).
+    register_session(INDEX_DIR_PATH)
+    atexit.register(unregister_session, INDEX_DIR_PATH)
+    try:
+        # Dispara reindex incremental em background (processo separado), sem bloquear
+        # o startup do MCP nem competir pelo GIL com o event loop [GA-XX]
+        _spawn_background_reindex()
 
-    # Watcher de workspace (§3.1): no-op sem ATLAS_WATCH=1
-    _start_watcher()
+        # Watcher de workspace (§3.1): no-op sem ATLAS_WATCH=1
+        _start_watcher()
 
-    # Roda o servidor MCP stdio de forma síncrona
-    app.run()
+        # Roda o servidor MCP stdio de forma síncrona
+        app.run()
+    finally:
+        unregister_session(INDEX_DIR_PATH)
 
 
 if __name__ == "__main__":

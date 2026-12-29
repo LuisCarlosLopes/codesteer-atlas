@@ -450,3 +450,71 @@ def test_timer_do_debounce_e_daemon(tmp_path):
     trigger.notify(tmp_path / "src" / "app.py")
 
     assert factory.timers[0].daemon is True
+
+
+# --- pending_files e registro ativo -------------------------------------------
+
+
+def test_pending_files_acumula_ordena_capa_e_limpa_no_fire(tmp_path):
+    trigger, factory, spy = _trigger(tmp_path)
+    assert trigger.has_pending_changes() is False
+    assert trigger.pending_files() == []
+
+    trigger.notify(tmp_path / "src" / "z.py")
+    trigger.notify(tmp_path / "src" / "a.py")
+    trigger.notify(tmp_path / "src" / "m.py")
+    trigger.notify(tmp_path / ".code-index" / "graph.json")  # ignorado
+
+    assert trigger.has_pending_changes() is True
+    assert trigger.pending_files() == ["src/a.py", "src/m.py", "src/z.py"]
+    assert trigger.pending_files(limit=2) == ["src/a.py", "src/m.py"]
+
+    factory.timers[0].fire()
+    assert spy.calls == 1
+    assert trigger.has_pending_changes() is False
+    assert trigger.pending_files() == []
+
+
+def test_pending_files_preservados_quando_spawner_falha(tmp_path):
+    spy = _SpawnSpy(raises=RuntimeError("falha no spawn"))
+    trigger, factory, _ = _trigger(tmp_path, spawn=spy)
+    trigger.notify(tmp_path / "src" / "a.py")
+
+    factory.timers[0].fire()
+
+    assert trigger.has_pending_changes() is True
+    assert trigger.pending_files() == ["src/a.py"]
+    assert trigger.clear_pending() == ["src/a.py"]
+    assert trigger.has_pending_changes() is False
+
+
+def test_registro_ativo_de_pending_files_por_index_dir(tmp_path, monkeypatch):
+    criados = []
+
+    class _FakeObserver:
+        def __init__(self):
+            self.scheduled = []
+            criados.append(self)
+
+        def schedule(self, handler, path, recursive=False):
+            self.scheduled.append((handler, path, recursive))
+
+        def start(self):
+            pass
+
+    _install_fake_watchdog(monkeypatch, _FakeObserver)
+    index_dir = tmp_path / ".code-index"
+    index_dir.mkdir()
+
+    try:
+        state = start_watcher_if_enabled(
+            tmp_path, _SpawnSpy(), env={"ATLAS_WATCH": "1"}, index_dir=index_dir, debounce_s=60.0
+        )
+        assert state == WATCH_ACTIVE
+        handler = criados[0].scheduled[0][0]
+        handler.on_any_event(_FakeEvent(str(tmp_path / "src" / "mod.py")))
+        assert watcher.get_active_pending_files(index_dir) == ["src/mod.py"]
+    finally:
+        watcher.clear_active_watcher(index_dir)
+
+    assert watcher.get_active_pending_files(index_dir) == []
