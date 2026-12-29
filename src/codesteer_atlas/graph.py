@@ -1793,7 +1793,7 @@ def _carry_over_scip_block(previous: dict, graph: dict) -> None:
         return
     surviving = sum(1 for edge in graph.get("edges", []) if edge.get("kind") == "calls")
     graph["scip"] = {**scip, "edges": surviving}
-    if scip.get("status") == "ok":
+    if scip.get("status") in {"ok", "preserved_by_guard"} and surviving > 0:
         _promote_scip_languages(graph, scip.get("languages", []))
 
 
@@ -1803,6 +1803,12 @@ def apply_scip_result(
     status: str,
     head_sha: Optional[str],
     languages: Iterable[str],
+    *,
+    preserve_previous_edges: Optional[List[dict]] = None,
+    guard_status: Optional[str] = None,
+    guard_warning: Optional[str] = None,
+    clear_scip: bool = False,
+    preserved_head_sha: Optional[str] = None,
 ) -> tuple[Path, dict]:
     """
     Aplica o resultado da ingestão SCIP ao `graph.json` já persistido (DECISÃO-002).
@@ -1810,13 +1816,54 @@ def apply_scip_result(
     Substitui **apenas** as arestas `kind="calls"`; as demais seguem intactas. Em
     status diferente de `ok` nada é reescrito além do bloco `graph["scip"]`, que
     declara a degradação sem descartar as arestas da ingestão anterior (Princípio VI).
+    Quando `preserve_previous_edges` é fornecido pelo `scip-guard`, restaura apenas
+    arestas `calls` SCIP cujos dois extremos ainda existem no grafo atual.
     """
     # As chaves `_*` são índices de consulta anexados por `load_graph`; ficam fora
     # do que é persistido, e a cópia evita mutar o dict que está no cache.
     graph = {key: value for key, value in load_graph(index_path).items() if not key.startswith("_")}
     previous = graph.get("scip") or {}
 
-    if status == "ok":
+    if preserve_previous_edges is not None:
+        valid_node_ids = {node["id"] for node in graph.get("nodes", [])}
+        surviving = [
+            dict(edge)
+            for edge in preserve_previous_edges
+            if edge.get("kind") == "calls"
+            and edge.get("origin") == "scip"
+            and edge.get("source") in valid_node_ids
+            and edge.get("target") in valid_node_ids
+        ]
+        kept_edges = [edge for edge in graph.get("edges", []) if edge.get("kind") != "calls"]
+        graph["edges"] = kept_edges + surviving
+        preserved_languages = sorted(set(languages or previous.get("languages", [])))
+        scip_block: dict = {
+            "status": status,
+            "head_sha": preserved_head_sha or previous.get("head_sha") or head_sha,
+            "languages": preserved_languages,
+            "edges": len(surviving),
+        }
+        if guard_status:
+            scip_block["guard_status"] = guard_status
+        if guard_warning:
+            scip_block["guard_warning"] = guard_warning
+        graph["scip"] = scip_block
+        if surviving and preserved_languages:
+            _promote_scip_languages(graph, preserved_languages)
+    elif clear_scip:
+        graph["edges"] = [edge for edge in graph.get("edges", []) if edge.get("kind") != "calls"]
+        scip_block = {
+            "status": status,
+            "head_sha": None,
+            "languages": [],
+            "edges": 0,
+        }
+        if guard_status:
+            scip_block["guard_status"] = guard_status
+        if guard_warning:
+            scip_block["guard_warning"] = guard_warning
+        graph["scip"] = scip_block
+    elif status == "ok":
         kept_edges = [edge for edge in graph.get("edges", []) if edge.get("kind") != "calls"]
         graph["edges"] = kept_edges + [dict(edge) for edge in call_edges]
         ingested_languages = sorted(set(languages))
@@ -1828,12 +1875,17 @@ def apply_scip_result(
         }
         _promote_scip_languages(graph, ingested_languages)
     else:
-        graph["scip"] = {
+        scip_block = {
             "status": status,
             "head_sha": previous.get("head_sha"),
             "languages": list(previous.get("languages", [])),
             "edges": int(previous.get("edges", 0)),
         }
+        if guard_status:
+            scip_block["guard_status"] = guard_status
+        if guard_warning:
+            scip_block["guard_warning"] = guard_warning
+        graph["scip"] = scip_block
 
     return _persist_graph(_finalize_graph(graph), index_path)
 
