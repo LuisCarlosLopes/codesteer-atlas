@@ -1580,11 +1580,14 @@ def prepare_expand_delivery(
             ):
                 outline = build_class_outline(chunk, storage.get_chunks_in_range(rel_path, start, end))
             if outline is not None:
-                # Classe grande: cabeçalho + métodos com `ref`; `next_ref` segue o corpo inteiro.
+                # Classe grande: cabeçalho extraído do `content` já redigido para
+                # preservar offsets e evitar vazamento de bloco cruzando `header_end`.
                 header_end, members = outline
-                raw_header = "".join(source_lines[start - 1:header_end])
-                header, _header_redacted = redact_secrets(raw_header, rel_path)
-                header_offset = min(len(header), len(content))
+                header_line_count = max(0, header_end - start + 1)
+                redacted_lines = content.split("\n")
+                header_parts = [line + "\n" for line in redacted_lines[:-1]] + [redacted_lines[-1]]
+                header = "".join(header_parts[:header_line_count])
+                header_offset = len(header)
                 entry["content"] = header
                 entry["content_range"] = [0, header_offset]
                 entry["content_complete"] = False
@@ -1658,11 +1661,19 @@ def prepare_expand_delivery(
                 if rationale_ref is None:
                     continue
                 if rationale_ref.kind == "annotation":
+                    text_value = rationale_ref.text
+                    if isinstance(text_value, str):
+                        text_value, ref_redactions = redact_secrets(text_value, rel_path)
+                        if ref_redactions > 0:
+                            entry["secrets_redacted"] = (
+                                entry.get("secrets_redacted", 0) + ref_redactions
+                            )
+                            warnings.append("secrets_redacted")
                     rationale_refs.append(
                         {
                             "kind": "annotation",
                             "key": rationale_ref.key,
-                            "text": rationale_ref.text,
+                            "text": text_value,
                         }
                     )
                 else:

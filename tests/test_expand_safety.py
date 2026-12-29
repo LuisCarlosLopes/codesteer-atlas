@@ -93,12 +93,14 @@ def _load_graph_payload(tmp_path: Path, nodes: list[dict], edges: list[dict]) ->
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def test_expand_skeleton_enabled_defaults_and_overrides():
+def test_expand_skeleton_enabled_defaults_and_overrides(capsys):
     assert expand_skeleton_enabled({}) is True
     assert expand_skeleton_enabled({EXPAND_SKELETON_ENV_FLAG: "1"}) is True
     assert expand_skeleton_enabled({EXPAND_SKELETON_ENV_FLAG: "true"}) is True
     assert expand_skeleton_enabled({EXPAND_SKELETON_ENV_FLAG: "0"}) is False
     assert expand_skeleton_enabled({EXPAND_SKELETON_ENV_FLAG: "FALSE"}) is False
+    assert expand_skeleton_enabled({EXPAND_SKELETON_ENV_FLAG: "maybe"}) is True
+    assert "AVISO" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -111,7 +113,10 @@ def test_expand_skeleton_enabled_defaults_and_overrides():
         (".env.sample", False),
         ("deploy/.env.template", False),
         ("secrets.yaml", True),
+        ("secrets/app.yaml", True),
         ("credentials.json", True),
+        ("credentials/prod.json", True),
+        ("secrets/.env.example", False),
         ("certs/server.pem", True),
         ("certs\\private.key", True),
         ("bundle.p12", True),
@@ -190,6 +195,50 @@ def test_redact_secrets_sensitive_config_assignments():
     assert "PRIVATE_KEY=none" in redacted
     assert "API_KEY_NAME=primary_key" in redacted
     assert "SAFE_FLAG=enabled" in redacted
+
+
+def test_redact_secrets_no_redos_and_preserves_multiline_count():
+    import time
+
+    adversarial = "-----BEGIN PRIVATE KEY-----" * 1000
+    t0 = time.perf_counter()
+    redacted, count = redact_secrets(adversarial, "src/key.py")
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    assert elapsed_ms < 50
+    assert count == 1
+    assert "BEGIN PRIVATE KEY" not in redacted
+
+    pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\nPRIVATE_BODY_PAYLOAD\n-----END RSA PRIVATE KEY-----"
+    redacted_pem, count_pem = redact_secrets(pem, "src/key.py")
+    assert count_pem == 1
+    assert redacted_pem.count("\n") == pem.count("\n")
+    assert "MIIEow" not in redacted_pem
+    assert "PRIVATE_BODY_PAYLOAD" not in redacted_pem
+
+
+def test_redact_secrets_escaped_quotes_and_prefixed_keys():
+    cfg = "\n".join(
+        [
+            '{"secret": "foo\\"BAR_REAL_SECRET"}',
+            "OPENAI_API_KEY=real_openai_val",
+            "DB_PASSWORD=real_db_pass",
+            'apiKey: "camel_secret_val"',
+            'clientSecret: "camel_client_secret"',
+            "OPENAI_API_KEY=${OPENAI_API_KEY}",
+            'db_password: "your_password"',
+            'API_KEY_NAME="primary"',
+        ]
+    )
+    redacted, count = redact_secrets(cfg, "config.json")
+    assert count == 5
+    assert "BAR_REAL_SECRET" not in redacted
+    assert "real_openai_val" not in redacted
+    assert "real_db_pass" not in redacted
+    assert "camel_secret_val" not in redacted
+    assert "camel_client_secret" not in redacted
+    assert "OPENAI_API_KEY=${OPENAI_API_KEY}" in redacted
+    assert 'db_password: "your_password"' in redacted
+    assert 'API_KEY_NAME="primary"' in redacted
 
 
 def test_redact_secrets_avoids_false_positives_in_env_example_and_code():
@@ -370,6 +419,22 @@ def test_detect_polymorphic_boundaries_identifies_patterns_and_caps_limit():
     assert detect_polymorphic_boundaries(graph, nodes[0], limit=0) == []
 
 
+def test_detect_polymorphic_boundaries_ignores_trivial_homonyms():
+    nodes = [
+        {"id": "sym:a.py#service", "kind": "symbol", "label": "service", "file_path": "a.py"},
+        {"id": "sym:b.py#__init__", "kind": "symbol", "label": "__init__", "file_path": "b.py"},
+        {"id": "sym:c.py#__init__", "kind": "symbol", "label": "__init__", "file_path": "c.py"},
+        {"id": "sym:b.py#run", "kind": "symbol", "label": "run", "file_path": "b.py"},
+        {"id": "sym:c.py#run", "kind": "symbol", "label": "run", "file_path": "c.py"},
+    ]
+    edges = [
+        {"source": "sym:a.py#service", "target": "sym:b.py#__init__", "kind": "calls"},
+        {"source": "sym:a.py#service", "target": "sym:b.py#run", "kind": "calls"},
+    ]
+    found = detect_polymorphic_boundaries({"nodes": nodes, "edges": edges}, nodes[0])
+    assert found == []
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # context_optimization — decode_expand_ref retrocompatível com :raw
 # ─────────────────────────────────────────────────────────────────────────────
@@ -456,6 +521,62 @@ def test_expand_redacts_secrets_before_pagination_offsets(server, tmp_path):
     assert count == 1
     assert "".join(parts) == expected_redacted
     assert "secrets_redacted" in warnings_seen
+
+
+def test_expand_redacts_secrets_in_rationale_refs(server, tmp_path):
+    secret = "ghp_" + "R1a2T3i4O5n6A7l8E9s0E1c2"
+    source = "def long_op():\n    return 1\n"
+    storage, chunk, _digest = _fixture_source(tmp_path, "rat.py", source)
+    chunk["references_json"] = json.dumps([f"why:usa token {secret}"])
+
+    text, _ = server.prepare_expand_delivery(storage, tmp_path, [chunk["chunk_id"]])
+    payload = json.loads(text)
+    item = payload["results"][0]
+    assert secret not in json.dumps(payload)
+    assert item["secrets_redacted"] == 1
+    assert "secrets_redacted" in payload["warnings"]
+    assert SECRET_REDACTION_MARKER in item["rationale_refs"][0]["text"]
+
+
+def test_expand_outline_redacts_private_key_crossing_header_boundary(server, tmp_path):
+    lines = [
+        "class Holder:\n",
+        "    KEY = '''-----BEGIN RSA PRIVATE KEY-----\n",
+        "    HEADER_SECRET_LINE_1\n",
+        "    def method(self):\n",
+        "        BODY_SECRET_LINE_2\n",
+        "        -----END RSA PRIVATE KEY-----'''\n",
+        "        return 1\n",
+    ] + [f"        # padding line {i} {'x' * 70}\n" for i in range(90)]
+    source = "".join(lines)
+    storage, chunk, _digest = _fixture_source(tmp_path, "holder.py", source, scope_type="class")
+    chunk["scope_name"] = "Holder"
+    storage.get_chunks_in_range.return_value = [
+        {
+            "id": "c" * 16,
+            "scope_name": "Holder.method",
+            "scope_type": "method",
+            "start_line": 4,
+            "end_line": len(lines),
+        }
+    ]
+
+    text, _ = server.prepare_expand_delivery(storage, tmp_path, [chunk["chunk_id"]])
+    payload = json.loads(text)
+    item = payload["results"][0]
+    assert "outline" in item
+    assert "HEADER_SECRET_LINE_1" not in item["content"]
+    assert "BEGIN RSA PRIVATE KEY" not in item["content"]
+    assert item["secrets_redacted"] == 1
+    assert "secrets_redacted" in payload["warnings"]
+
+    # Continuação a partir do next_ref do outline não vaza o fim da chave e alinha offsets.
+    next_text, _ = server.prepare_expand_delivery(storage, tmp_path, [item["next_ref"]])
+    next_item = json.loads(next_text)["results"][0]
+    assert "BODY_SECRET_LINE_2" not in next_item["content"]
+    assert "END RSA PRIVATE KEY" not in next_item["content"]
+    assert next_item["content_range"][0] == item["content_range"][1]
+    assert item["content"] + next_item["content"] == redact_secrets(source, "holder.py")[0]
 
 
 def test_expand_skeleton_and_raw_roundtrip(server, tmp_path):

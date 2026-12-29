@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from pathlib import PurePosixPath
 from typing import Any, Mapping, Optional, Sequence
 
@@ -26,11 +27,9 @@ _SAFE_ENV_SUFFIXES = (".example", ".sample", ".template")
 _SENSITIVE_EXTS = (".pem", ".key", ".p12")
 _CONFIG_EXTS = (".yaml", ".yml", ".json", ".toml", ".ini")
 
-# Chaves privadas e tokens de alta confiança: redigidos em qualquer arquivo.
-_PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 _-]*PRIVATE KEY-----.*?-----END [A-Z0-9 _-]*PRIVATE KEY-----",
-    re.DOTALL,
-)
+# Cabeçalhos e rodapés de chaves privadas sem quantificadores dotall/lazy (varredura O(N)).
+_BEGIN_PRIVATE_KEY_RE = re.compile(r"-----BEGIN [A-Z0-9 _-]*PRIVATE KEY-----")
+_END_PRIVATE_KEY_RE = re.compile(r"-----END [A-Z0-9 _-]*PRIVATE KEY-----")
 _HIGH_CONFIDENCE_TOKEN_RES = (
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bghp_[A-Za-z0-9]{20,}\b"),
@@ -41,12 +40,17 @@ _HIGH_CONFIDENCE_TOKEN_RES = (
 _BEARER_TOKEN_RE = re.compile(r"(?i)(\bBearer[ \t]+)([A-Za-z0-9._~+/=-]{20,})")
 
 # Atribuições sensíveis aplicadas apenas quando o caminho indica arquivo de configuração/segredo.
+# Aceita prefixos e camelCase (ex.: OPENAI_API_KEY, DB_PASSWORD, apiKey, clientSecret),
+# sem sufixo após o token para evitar falsos positivos como API_KEY_NAME.
 _SENSITIVE_KEYS = (
-    r"password|passwd|secret|api_key|access_token|auth_token|client_secret|private_key"
+    r"[A-Za-z0-9_.-]*(?:"
+    r"api[_-]?key|password|passwd|secret|access[_-]?token|"
+    r"auth[_-]?token|client[_-]?secret|private[_-]?key"
+    r")"
 )
 _ASSIGNMENT_RE = re.compile(
     rf"""(?im)(?P<prefix>(?:^|[\s{{,\[;])["']?(?:{_SENSITIVE_KEYS})["']?[ \t]*[:=][ \t]*)"""
-    r"""(?:(?P<quote>["'])(?P<qvalue>(?:(?!(?P=quote)).)+)(?P=quote)|(?P<uvalue>[^\s,#;}\]]+))"""
+    r"""(?:"(?P<dqvalue>(?:\\.|[^"\\\r\n])*)"|'(?P<sqvalue>(?:\\.|[^'\\\r\n])*)'|(?P<uvalue>[^\s,#;}\]]+))"""
 )
 
 _PLACEHOLDER_EXACT = frozenset(
@@ -116,30 +120,65 @@ _DYNAMIC_DISPATCH_RE = re.compile(
     r"(?:callback|dispatch|hook|registry|plugin|middleware|event_bus|listener|subscriber)",
     re.IGNORECASE,
 )
+_TRIVIAL_HOMONYM_LABELS = frozenset(
+    {
+        "__init__",
+        "__str__",
+        "__repr__",
+        "__eq__",
+        "__hash__",
+        "__enter__",
+        "__exit__",
+        "run",
+        "main",
+        "get",
+        "set",
+        "close",
+        "open",
+        "read",
+        "write",
+        "load",
+        "save",
+        "init",
+        "start",
+        "stop",
+        "reset",
+        "update",
+        "delete",
+        "create",
+    }
+)
 
 
 def expand_skeleton_enabled(environ: Optional[Mapping[str, str]] = None) -> bool:
     """Ligado por padrão: apenas `0`/`false` desliga esqueletização e janelamento."""
     values = environ if environ is not None else os.environ
     raw = (values.get(EXPAND_SKELETON_ENV_FLAG) or "").strip().lower()
+    if raw not in {"", "0", "1", "true", "false"}:
+        print(
+            f"[atlas] AVISO: valor inválido para {EXPAND_SKELETON_ENV_FLAG}={raw!r}; "
+            "mantendo ligado (use 1/true/0/false).",
+            file=sys.stderr,
+        )
     return raw not in {"0", "false"}
 
 
 def is_sensitive_config_path(rel_path: str) -> bool:
-    """Indica se o caminho relativo sugere arquivo de configuração ou segredo."""
+    """Indica se o caminho relativo sugere arquivo ou diretório de configuração/segredo."""
     if not rel_path:
         return False
     normalized = rel_path.replace("\\", "/")
-    base = PurePosixPath(normalized).name.lower()
-    if not base:
+    parts = [part.lower() for part in PurePosixPath(normalized).parts if part not in ("", "/")]
+    if not parts:
         return False
-    if base == ".env":
+    base = parts[-1]
+    if base.startswith(".env.") and base.endswith(_SAFE_ENV_SUFFIXES):
+        return False
+    if base == ".env" or base.startswith(".env."):
         return True
-    if base.startswith(".env."):
-        return not base.endswith(_SAFE_ENV_SUFFIXES)
     if base.endswith(_SENSITIVE_EXTS):
         return True
-    if "secret" in base or "credential" in base:
+    if any("secret" in part or "credential" in part for part in parts):
         return True
     return base.startswith("config") and base.endswith(_CONFIG_EXTS)
 
@@ -163,6 +202,42 @@ def _is_placeholder_or_ref(value: str) -> bool:
     return set(stripped) <= {"*", "x", "X", "."}
 
 
+def _redacted_block_preserving_lines(block: str) -> str:
+    """Preserva o número de quebras de linha ao redigir blocos multilinhas."""
+    newline_count = block.count("\n")
+    if newline_count == 0:
+        return SECRET_REDACTION_MARKER
+    sep = "\r\n" if "\r\n" in block else "\n"
+    return SECRET_REDACTION_MARKER + (sep + SECRET_REDACTION_MARKER) * newline_count
+
+
+def _redact_private_keys(text: str) -> tuple[str, int]:
+    """Redige blocos `PRIVATE KEY` em varredura linear O(N), sem ReDoS."""
+    if "PRIVATE KEY-----" not in text:
+        return text, 0
+    parts: list[str] = []
+    cursor = 0
+    count = 0
+    while True:
+        begin_match = _BEGIN_PRIVATE_KEY_RE.search(text, cursor)
+        if begin_match is None:
+            parts.append(text[cursor:])
+            break
+        end_match = _END_PRIVATE_KEY_RE.search(text, begin_match.end())
+        parts.append(text[cursor:begin_match.start()])
+        if end_match is None:
+            block = text[begin_match.start():]
+            parts.append(_redacted_block_preserving_lines(block))
+            count += 1
+            break
+        block_end = end_match.end()
+        block = text[begin_match.start():block_end]
+        parts.append(_redacted_block_preserving_lines(block))
+        count += 1
+        cursor = block_end
+    return "".join(parts), count
+
+
 def redact_secrets(text: str, rel_path: str = "") -> tuple[str, int]:
     """
     Redige segredos no texto e retorna `(texto_redigido, qtd_redacoes)`.
@@ -173,14 +248,13 @@ def redact_secrets(text: str, rel_path: str = "") -> tuple[str, int]:
     if not text:
         return text, 0
 
-    count = 0
+    redacted, count = _redact_private_keys(text)
 
     def _replace_marker(_match: re.Match[str]) -> str:
         nonlocal count
         count += 1
         return SECRET_REDACTION_MARKER
 
-    redacted = _PRIVATE_KEY_RE.sub(_replace_marker, text)
     for pattern in _HIGH_CONFIDENCE_TOKEN_RES:
         redacted = pattern.sub(_replace_marker, redacted)
 
@@ -198,8 +272,12 @@ def redact_secrets(text: str, rel_path: str = "") -> tuple[str, int]:
 
         def _replace_assignment(match: re.Match[str]) -> str:
             nonlocal count
-            quote = match.group("quote") or ""
-            value = match.group("qvalue") if quote else match.group("uvalue")
+            if match.group("dqvalue") is not None:
+                quote, value = '"', match.group("dqvalue")
+            elif match.group("sqvalue") is not None:
+                quote, value = "'", match.group("sqvalue")
+            else:
+                quote, value = "", match.group("uvalue")
             if value is None or _is_placeholder_or_ref(value):
                 return match.group(0)
             count += 1
@@ -436,14 +514,17 @@ def detect_polymorphic_boundaries(
     }
     edges = graph.get("edges") or []
     reverse = graph.get("_reverse_adjacency") or {}
-    if not reverse and edges:
-        built_reverse: dict[str, list[tuple[str, str, dict[str, Any]]]] = {}
-        for edge in edges:
-            target_id = edge.get("target")
-            source_id = edge.get("source")
-            kind = edge.get("kind")
-            if target_id and source_id and kind:
-                built_reverse.setdefault(target_id, []).append((source_id, kind, edge))
+    out_by_source: dict[str, list[dict[str, Any]]] = {}
+    built_reverse: dict[str, list[tuple[str, str, dict[str, Any]]]] = {}
+    for edge in edges:
+        source_id = edge.get("source")
+        target_id = edge.get("target")
+        kind = edge.get("kind")
+        if source_id:
+            out_by_source.setdefault(source_id, []).append(edge)
+        if not reverse and target_id and source_id and kind:
+            built_reverse.setdefault(target_id, []).append((source_id, kind, edge))
+    if not reverse and built_reverse:
         reverse = built_reverse
 
     seeds: set[str] = set()
@@ -455,11 +536,12 @@ def detect_polymorphic_boundaries(
         file_id = f"file:{file_path}"
         if file_id in nodes_by_id:
             seeds.add(file_id)
-    for edge in edges:
-        if edge.get("kind") == "contains" and edge.get("source") == node_id:
-            target_id = edge.get("target")
-            if target_id:
-                seeds.add(target_id)
+    if node_id:
+        for edge in out_by_source.get(node_id, ()):
+            if edge.get("kind") == "contains":
+                target_id = edge.get("target")
+                if target_id:
+                    seeds.add(target_id)
 
     # Índice label -> símbolos para detectar nomes polimórficos com múltiplas definições.
     symbols_by_label: dict[str, list[str]] = {}
@@ -470,13 +552,14 @@ def detect_polymorphic_boundaries(
                 symbols_by_label.setdefault(label, []).append(item_id)
 
     candidates: set[str] = set(seeds)
-    for edge in edges:
-        src = edge.get("source")
-        dst = edge.get("target")
-        if src in seeds and dst in nodes_by_id:
-            candidates.add(dst)
-        elif dst in seeds and src in nodes_by_id:
-            candidates.add(src)
+    for seed_id in seeds:
+        for edge in out_by_source.get(seed_id, ()):
+            dst = edge.get("target")
+            if dst in nodes_by_id:
+                candidates.add(dst)
+        for src, _edge_kind, _edge in reverse.get(seed_id, ()):
+            if src in nodes_by_id:
+                candidates.add(src)
 
     found: dict[tuple[str, str], dict[str, Any]] = {}
 
@@ -499,7 +582,7 @@ def detect_polymorphic_boundaries(
         kind = str(cand.get("kind") or "")
         label = str(cand.get("label") or "")
         in_edges = reverse.get(cand_id, [])
-        out_edges = [edge for edge in edges if edge.get("source") == cand_id]
+        out_edges = out_by_source.get(cand_id, [])
 
         impl_sources = {
             src for src, edge_kind, _edge in in_edges
@@ -533,7 +616,12 @@ def detect_polymorphic_boundaries(
             if len(dyn_neighbors) >= 2:
                 _add("dynamic_dispatch", cand_id, cand, len(dyn_neighbors))
 
-        if cand_id not in seeds and label:
+        if (
+            cand_id not in seeds
+            and label
+            and len(label) >= 4
+            and label.lower() not in _TRIVIAL_HOMONYM_LABELS
+        ):
             same_name = symbols_by_label.get(label) or []
             if len(same_name) >= 2:
                 _add("multiple_implementations", cand_id, cand, len(same_name))
