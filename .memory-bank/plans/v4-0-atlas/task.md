@@ -14,9 +14,9 @@ Legenda: `[ ]` pendente · `[/]` em andamento · `[x]` concluído · `[!]` bloqu
 
 | Branch | Itens Doc 2.4 | Subagente | Implementação | Consistência/Validação | Code Review | Merge `v4.0` | Evidências / SHA |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `feat/v4-ast-imports-frameworks` | 2.4.1 (AST +8 langs, aliases/barrels/workspaces, `FrameworkResolvers`) | `ast-graph-engineer` | `[ ]` | `[ ]` | `[ ]` | `[ ]` | — |
-| `feat/v4-ranking-ppr` | 2.4.4 (`name_segment_vocab` + `projectNameTokens`) + 2.4.6 (PPR/RWR) | `search-ranking-engineer` | `[ ]` | `[ ]` | `[ ]` | `[ ]` | — |
-| `feat/v4-expand-context-safety` | 2.4.5 (esqueletização, janelamento *call sites*, *drift*, *polymorphic boundaries*, segredos) | `context-runtime-engineer` | `[ ]` | `[ ]` | `[ ]` | `[ ]` | — |
+| `feat/v4-ast-imports-frameworks` | 2.4.1 (AST +8 langs, aliases/barrels/workspaces, `FrameworkResolvers`) | `ast-graph-engineer` | `[x]` | `[x]` (`PASS`, `785 passed`, 88.69%) | `[x]` (`APPROVED`) | `[x]` | `f339859` → merge `ed6e836` |
+| `feat/v4-ranking-ppr` | 2.4.4 (`name_segment_vocab` + `projectNameTokens`) + 2.4.6 (PPR/RWR) | `search-ranking-engineer` | `[x]` | `[x]` (`PASS`, `780 passed`, 88.39%) | `[x]` (`CHANGES_REQUESTED`→corrigido em `31a451b`) | `[x]` | `31a451b` → merge `b345f36` |
+| `feat/v4-expand-context-safety` | 2.4.5 (esqueletização, janelamento *call sites*, *drift*, *polymorphic boundaries*, segredos) | `context-runtime-engineer` | `[x]` | `[x]` (`PASS`, `806 passed`, 88.59%) | `[x]` (`APPROVED` em `97ab158`) | `[x]` | `97ab158` → merge `0c5111f` |
 
 ## Onda 2 — Entregas Paralelas (pós-merge da Onda 1)
 
@@ -41,7 +41,7 @@ Legenda: `[ ]` pendente · `[/]` em andamento · `[x]` concluído · `[!]` bloqu
 
 | Branch / Config | Flags | Status vs `baseline.json` | Observações |
 | --- | --- | --- | --- |
-| `v4.0` baseline | padrão | pendente | Capturar antes/junto à Branch 2 |
-| `feat/v4-ranking-ppr` | `ATLAS_RERANK_SEGMENTS=1` | pendente | — |
-| `feat/v4-ranking-ppr` | `ATLAS_STRUCTURAL_MODE=ppr` | pendente | — |
-| `v4.0` final | padrão | pendente | — |
+| `v4.0` baseline | padrão | `PASS` (ref) | `MRR 0.4165 / Recall@5 0.6071` (`2606` chunks) |
+| `feat/v4-ranking-ppr` | `ATLAS_RERANK_SEGMENTS=1` | opt-in (`"0"`) | `MRR 0.4197 / Recall@5 0.5714` (`cross_file` Recall@5 `0.2000→0.0000`) |
+| `feat/v4-ranking-ppr` | `ATLAS_STRUCTURAL_MODE=ppr` | opt-in (`"spreading"`) | `MRR 0.4260 / Recall@5 0.6071` (`natural` `0.1375→0.0764` vs `spreading` `0.4405`) |
+| `v4.0` final | padrão | pendente | Confirmar na Onda 3 |
