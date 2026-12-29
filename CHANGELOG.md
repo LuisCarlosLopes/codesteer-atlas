@@ -7,7 +7,20 @@ projeto adota [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+## [4.0.0] - 2026-12-29
+
+Análise estática ampliada (AST em +8 linguagens, aliases JS/TS, barrels,
+monorepos e `FrameworkResolvers`), proteção `scip-guard`, diagnóstico de corpus
+`atlas-census`, ranking por segmentos e PPR estrutural opt-in (medidos no
+golden set), segurança de contexto (redação de segredos, `drift`, esqueletização
+e fronteiras polimórficas) e coordenação leve multi-sessão com detecção de
+working tree sujo. O kernel nativo Rust/PyO3 (item 2.4.8) permanece condicional
+e fora do escopo da v4.0 (o Tree-sitter C nativo não é o gargalo atual).
+
 ### Added
+
+- Legenda e traçado dedicados (`framework_heuristic`, traço-ponto) para arestas
+  heurísticas de framework no visualizador offline `graph.html` (`viewer.py`).
 
 - Coordenação multi-sessão, `pending_files` e detecção de working tree sujo:
   novo módulo `session_cache.py` (`MtimeJsonCache`, `is_pid_alive` multiplataforma

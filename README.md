@@ -139,7 +139,10 @@ Com o MCP conectado e o índice criado, peça ao agente para procurar no projeto
 atlas-index --workspace .
 atlas-index --workspace . --full
 atlas-index --workspace . --paths src --paths docs
+atlas-census --workspace . --suggest-ignore
 ```
+
+Use `atlas-census --workspace .` antes da primeira indexação para ver a distribuição por linguagem/tier e sugerir (ou gravar de forma idempotente com `--write-atlasignore`) regras de `.atlasignore` para fixtures, código gerado e bundles minificados.
 
 O agente também pode chamar a ferramenta `atlas_index`. A primeira indexação continua manual. A partir daí, abrir o editor dispara uma atualização incremental em segundo plano. O registro fica em `.code-index/background_reindex.log`.
 
@@ -235,6 +238,11 @@ O Jev fica de fora: ele reordena e pode retirar um irrelevante, e também envia 
 | `ATLAS_RERANK_MODEL` | `Xenova/ms-marco-MiniLM-L-6-v2` | Cross-encoder local no lugar da reordenação por texto. Ausente, permanece a reordenação local. |
 | `ATLAS_WATCH` | `1` | Reindexa sozinho depois que você salva. Exige o extra `codesteer-atlas[watch]`. Só o valor `1` liga. |
 | `ATLAS_SCIP` | `1` | Registra quem chama quem, se o indexador da linguagem estiver instalado. Só o valor `1` liga. |
+| `ATLAS_SCIP_GUARD` | `strict` | Protege cobertura SCIP prévia contra downgrade silencioso (`protect` padrão preserva arestas válidas; `strict` bloqueia com erro). |
+| `ATLAS_ALLOW_SCIP_DOWNGRADE` | `1` | Permite explicitamente rebaixar/limpar cobertura SCIP prévia (equivale à flag CLI `--allow-scip-downgrade`). |
+| `ATLAS_RERANK_SEGMENTS` | `1` | Opt-in: adiciona bônus lexical por segmentos de identificador (`camelCase`/`PascalCase`/`snake_case`) e desvaloriza tokens do nome do repositório. |
+| `ATLAS_STRUCTURAL_MODE` | `ppr` | Opt-in: seleciona Personalized PageRank/RWR no braço `structural=True` (padrão `spreading`). |
+| `ATLAS_EXPAND_SKELETON` | `0` | Esqueletização/janelamento adaptativo para funções/métodos longos em `atlas_expand` (ligado por padrão; `0` desliga). |
 | `ATLAS_SEMANTIC` | `1` | Gera o propósito de cada símbolo. Sem URL configurada, o índice estrutural segue completo. Só o valor `1` liga. Envia conteúdo para a origem configurada. |
 | `ATLAS_SEMANTIC_LOCAL_URL` | `http://127.0.0.1:8080/v1/chat/completions` | Endpoint local de propósito. Entra depois do sampling do MCP. |
 | `ATLAS_SEMANTIC_API_URL` | `https://openrouter.ai/api/v1/chat/completions` | API de propósito. Não há host padrão. |

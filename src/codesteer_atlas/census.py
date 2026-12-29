@@ -159,6 +159,14 @@ def analyze_workspace_census(workspace_path: Path) -> CensusReport:
         for f_name in sorted(file_names):
             file_path = current_path / f_name
             total_scanned += 1
+            if file_path.is_symlink():
+                try:
+                    if not file_path.resolve().is_relative_to(root):
+                        ignored += 1
+                        continue
+                except OSError:
+                    ignored += 1
+                    continue
             if should_ignore(file_path, root, atlas_spec):
                 ignored += 1
                 continue
@@ -268,6 +276,10 @@ def write_atlasignore_suggestions(
     """
     root = Path(workspace_path).resolve()
     target = root / ATLASIGNORE_FILENAME
+    if target.is_symlink() and not target.resolve().is_relative_to(root):
+        raise ValueError(
+            f"O arquivo '{target}' é um symlink apontando para fora do workspace '{root}'."
+        )
     existing_lines: List[str] = []
     if target.is_file():
         existing_lines = target.read_text(encoding="utf-8", errors="ignore").splitlines()
