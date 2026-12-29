@@ -32,6 +32,18 @@ projeto adota [Versionamento Semântico](https://semver.org/lang/pt-BR/).
     (`0.1375` → `0.0764`) e latência (`31.31` → `48.15 ms`).
   - Combinado (`segments=1`, `ppr`, `--structural`): MRR `0.4305` (`+0.0140` vs baseline),
     Recall@5 `0.6071`.
+- Suporte AST por símbolo para mais 8 linguagens (`rust`, `php`, `ruby`, `c`,
+  `cpp`, `kotlin`, `swift`, `scala`), com escopo hierárquico (`Parent.child`)
+  e extração local de `#include "..."` em C/C++ (tier `treesitter`).
+- Resolução avançada de imports JS/TS em `graph.py`: leitura de `tsconfig.json`
+  e `jsconfig.json` (JSONC com comentários e trailing commas, `extends` local
+  com proteção contra path traversal e ciclos), `baseUrl`/`paths` com wildcards,
+  pacotes de monorepo (`package.json` `workspaces` e `pnpm-workspace.yaml`) e
+  cadeias de barrels/re-exports limitadas à profundidade 3 sem ciclos.
+- Sistema plugável `FrameworkResolvers` (`frameworks.py`) para Next.js/React App
+  Router, NestJS, FastAPI, Django e Spring, emitindo arestas com
+  `origin="framework_heuristic"`, métricas `metrics.frameworks_detected` e
+  degradação isolada por resolver em `stderr`.
 
 ### Fixed
 

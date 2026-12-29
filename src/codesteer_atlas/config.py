@@ -353,6 +353,8 @@ IMPORT_RESOLUTION_TIERS: dict[str, frozenset[str]] = {
             "php",
             "ruby",
             "swift",
+            "c",
+            "cpp",
         }
     ),
     "none": frozenset(
@@ -364,8 +366,6 @@ IMPORT_RESOLUTION_TIERS: dict[str, frozenset[str]] = {
             "dart",
             "pascal",
             "vb6",
-            "c",
-            "cpp",
             "sql",
             "bash",
             "yaml",
@@ -512,3 +512,11 @@ STRUCTURAL_MODE_ENV_FLAG = "ATLAS_STRUCTURAL_MODE"
 STRUCTURAL_PPR_ALPHA = 0.25
 STRUCTURAL_PPR_ITERATIONS = 25
 STRUCTURAL_PPR_TOLERANCE = 1e-6
+
+# ---------------------------------------------------------------------------
+# v4.0 — aliases JS/TS, barrels/re-exports e FrameworkResolvers (heurísticos)
+# ---------------------------------------------------------------------------
+
+FRAMEWORK_EDGE_ORIGIN = "framework_heuristic"
+BARREL_MAX_DEPTH = 3
+TSCONFIG_EXTENDS_MAX_DEPTH = 8
