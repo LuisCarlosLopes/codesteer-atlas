@@ -353,6 +353,8 @@ IMPORT_RESOLUTION_TIERS: dict[str, frozenset[str]] = {
             "php",
             "ruby",
             "swift",
+            "c",
+            "cpp",
         }
     ),
     "none": frozenset(
@@ -364,8 +366,6 @@ IMPORT_RESOLUTION_TIERS: dict[str, frozenset[str]] = {
             "dart",
             "pascal",
             "vb6",
-            "c",
-            "cpp",
             "sql",
             "bash",
             "yaml",
@@ -497,3 +497,13 @@ def resolve_git_history_window(
             f"A janela histórica aceita de 1 a {GIT_HISTORY_MAX_MONTHS} meses."
         )
     return commits, months
+
+
+# ---------------------------------------------------------------------------
+# v4.0 — aliases JS/TS, barrels/re-exports e FrameworkResolvers (heurísticos)
+# ---------------------------------------------------------------------------
+
+FRAMEWORK_EDGE_ORIGIN = "framework_heuristic"
+BARREL_MAX_DEPTH = 3
+TSCONFIG_EXTENDS_MAX_DEPTH = 8
+

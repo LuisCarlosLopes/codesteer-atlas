@@ -1402,3 +1402,301 @@ def test_touches_nao_altera_o_grau_do_simbolo(temp_storage):
     )
 
     assert grau_depois == grau_antes
+
+
+# ---------------------------------------------------------------------------
+# v4.0 — tsconfig/jsconfig JSONC + extends, monorepo, barrels, C/C++ e frameworks
+# ---------------------------------------------------------------------------
+
+
+def test_parse_jsonc_tolera_comentarios_e_trailing_commas_preservando_strings():
+    from codesteer_atlas.graph import _parse_jsonc
+
+    raw = """
+{
+  // comentário de linha
+  "compilerOptions": {
+    "baseUrl": ".", /* comentário de bloco */
+    "paths": {
+      "@/*": ["src/*",], // trailing comma em lista
+      "url": ["https://example.com//keep"],
+    },
+  },
+}
+"""
+    parsed = _parse_jsonc(raw)
+    assert parsed is not None
+    assert parsed["compilerOptions"]["paths"]["@/*"] == ["src/*"]
+    assert parsed["compilerOptions"]["paths"]["url"] == ["https://example.com//keep"]
+
+
+def test_load_js_ts_configs_resolve_extends_local_e_bloqueia_traversal_e_ciclo(tmp_path):
+    from codesteer_atlas.graph import load_js_ts_configs
+
+    outside = tmp_path.parent / "secret-tsconfig.json"
+    outside.write_text('{"compilerOptions":{"paths":{"@leak/*":["/*"]}}}', encoding="utf-8")
+
+    (tmp_path / "tsconfig.base.json").write_text(
+        """
+{
+  // base compartilhada
+  "extends": "./tsconfig.cycle.json",
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": {
+      "@base/*": ["packages/base/src/*",],
+    },
+  },
+}
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "tsconfig.cycle.json").write_text(
+        '{"extends": "./tsconfig.base.json"}', encoding="utf-8"
+    )
+    (tmp_path / "tsconfig.json").write_text(
+        """
+{
+  "extends": ["./tsconfig.base.json", "../secret-tsconfig.json"],
+  "compilerOptions": {
+    "paths": {
+      "@/*": ["src/*"],
+    },
+  },
+}
+""",
+        encoding="utf-8",
+    )
+    try:
+        configs = load_js_ts_configs(tmp_path)
+    finally:
+        outside.unlink(missing_ok=True)
+
+    root_cfg = configs[""]
+    assert root_cfg.base_url == ""
+    assert root_cfg.paths["@/*"] == ["src/*"]
+    assert root_cfg.paths["@base/*"] == ["packages/base/src/*"]
+    assert "@leak/*" not in root_cfg.paths
+
+
+def test_js_ts_resolve_aliases_baseurl_e_jsconfig(tmp_path):
+    from codesteer_atlas.graph import _resolve_js_ts_import, load_js_ts_configs
+
+    (tmp_path / "jsconfig.json").write_text(
+        """
+{
+  "compilerOptions": {
+    "baseUrl": "src",
+    "paths": {
+      "@/*": ["./*"],
+      "@shared": ["shared/index.js"],
+    },
+  },
+}
+""",
+        encoding="utf-8",
+    )
+    configs = load_js_ts_configs(tmp_path)
+    manifest_files = {
+        "src/app.js",
+        "src/utils/fmt.js",
+        "src/shared/index.js",
+        "src/lib/math.ts",
+    }
+
+    assert (
+        _resolve_js_ts_import("src/app.js", "@/utils/fmt", manifest_files, js_ts_configs=configs)
+        == "src/utils/fmt.js"
+    )
+    assert (
+        _resolve_js_ts_import("src/app.js", "@shared", manifest_files, js_ts_configs=configs)
+        == "src/shared/index.js"
+    )
+    assert (
+        _resolve_js_ts_import("src/app.js", "lib/math", manifest_files, js_ts_configs=configs)
+        == "src/lib/math.ts"
+    )
+
+
+def test_load_workspace_packages_suporta_package_json_e_pnpm(tmp_path):
+    from codesteer_atlas.graph import _resolve_js_ts_import, load_workspace_packages
+
+    (tmp_path / "package.json").write_text(
+        json.dumps({"workspaces": {"packages": ["packages/*"]}}), encoding="utf-8"
+    )
+    (tmp_path / "pnpm-workspace.yaml").write_text(
+        "packages:\n  - 'apps/*'\n  - '!apps/ignored'\n", encoding="utf-8"
+    )
+    ui_dir = tmp_path / "packages" / "ui" / "src"
+    ui_dir.mkdir(parents=True)
+    (tmp_path / "packages" / "ui" / "package.json").write_text(
+        json.dumps({"name": "@acme/ui", "exports": {".": {"import": "./src/index.ts"}}}),
+        encoding="utf-8",
+    )
+    (ui_dir / "index.ts").write_text("export * from './Button';\n", encoding="utf-8")
+    (ui_dir / "Button.tsx").write_text("export function Button() {}\n", encoding="utf-8")
+
+    web_dir = tmp_path / "apps" / "web" / "src"
+    web_dir.mkdir(parents=True)
+    (tmp_path / "apps" / "web" / "package.json").write_text(
+        json.dumps({"name": "@acme/web", "main": "src/main.ts"}), encoding="utf-8"
+    )
+    (web_dir / "main.ts").write_text("import { Button } from '@acme/ui';\n", encoding="utf-8")
+
+    ws_packages = load_workspace_packages(tmp_path)
+    assert ws_packages == {
+        "@acme/ui": "packages/ui/src/index.ts",
+        "@acme/web": "apps/web/src/main.ts",
+    }
+
+    manifest_files = {
+        "packages/ui/src/index.ts",
+        "packages/ui/src/Button.tsx",
+        "apps/web/src/main.ts",
+    }
+    assert (
+        _resolve_js_ts_import(
+            "apps/web/src/main.ts",
+            "@acme/ui",
+            manifest_files,
+            workspace_packages=ws_packages,
+        )
+        == "packages/ui/src/index.ts"
+    )
+    assert (
+        _resolve_js_ts_import(
+            "apps/web/src/main.ts",
+            "@acme/ui/Button",
+            manifest_files,
+            workspace_packages=ws_packages,
+        )
+        == "packages/ui/src/Button.tsx"
+    )
+
+
+def test_barrel_reexport_respeita_profundidade_maxima_e_evita_ciclo(tmp_path):
+    from codesteer_atlas.graph import _build_import_context, _resolve_js_ts_targets
+
+    files = {
+        "src/app.ts": "import { A } from './b0';\n",
+        "src/b0.ts": "export * from './b1';\nexport { Cycle } from './b0';\n",
+        "src/b1.ts": "export { A } from './b2';\n",
+        "src/b2.ts": "export * from './b3';\nexport * from './b0';\n",
+        "src/b3.ts": "export * from './b4';\n",
+        "src/b4.ts": "export const A = 1;\n",
+    }
+    for rel, content in files.items():
+        target = tmp_path / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+
+    ctx = _build_import_context(set(files), {}, workspace_root=tmp_path)
+    resolved = _resolve_js_ts_targets("src/app.ts", "./b0", ctx)
+
+    # b0 (depth 0), b1 (1), b2 (2), b3 (3); b4 fica fora do limite BARREL_MAX_DEPTH=3
+    assert resolved == ["src/b0.ts", "src/b1.ts", "src/b2.ts", "src/b3.ts"]
+    assert "src/b4.ts" not in resolved
+    assert "src/app.ts" not in resolved
+
+
+def test_c_cpp_include_local_gera_aresta_imports(tmp_path, temp_storage):
+    manifest = _make_multi_language_index(
+        temp_storage,
+        tmp_path,
+        {"src/main.c": "c", "src/local.h": "c", "src/app.cpp": "cpp", "include/api.hpp": "cpp"},
+        {"src/main.c": ["local.h"], "src/app.cpp": ["api.hpp"]},
+        {},
+    )
+
+    graph = json.loads(
+        build_and_write(
+            temp_storage, manifest, temp_storage.index_dir, workspace_root=tmp_path
+        ).read_text(encoding="utf-8")
+    )
+    import_pairs = {(e["source"], e["target"], e.get("origin")) for e in _import_edges(graph)}
+
+    assert ("file:src/main.c", "file:src/local.h", "treesitter") in import_pairs
+    assert ("file:src/app.cpp", "file:include/api.hpp", "treesitter") in import_pairs
+    assert graph["resolution_coverage"]["treesitter"] == ["c", "cpp"]
+    assert graph["resolution_coverage"]["files_unresolved"] == 0
+
+
+def test_build_graph_integra_frameworks_e_marca_origin_framework_heuristic(tmp_path, temp_storage):
+    manifest = _make_multi_language_index(
+        temp_storage,
+        tmp_path,
+        {
+            "src/api/main.py": "python",
+            "src/api/users.py": "python",
+            "src/api/__init__.py": "python",
+        },
+        {},
+        {},
+    )
+    (tmp_path / "src/api").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "src/api/main.py").write_text(
+        "from fastapi import FastAPI\nfrom . import users\napp = FastAPI()\napp.include_router(users.router)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src/api/users.py").write_text(
+        "from fastapi import APIRouter\nrouter = APIRouter()\n", encoding="utf-8"
+    )
+    (tmp_path / "src/api/__init__.py").write_text("", encoding="utf-8")
+
+    graph = json.loads(
+        build_and_write(
+            temp_storage, manifest, temp_storage.index_dir, workspace_root=tmp_path
+        ).read_text(encoding="utf-8")
+    )
+
+    assert graph["metrics"]["frameworks_detected"] == ["fastapi"]
+    fw_edges = [
+        e for e in graph["edges"] if e.get("origin") == "framework_heuristic"
+    ]
+    assert any(
+        e["source"] == "file:src/api/main.py"
+        and e["target"] == "file:src/api/users.py"
+        and e["kind"] == "imports"
+        for e in fw_edges
+    )
+
+
+def test_build_incremental_remove_aresta_heuristica_obsoleta(tmp_path, temp_storage):
+    from codesteer_atlas.graph import build_and_write_incremental
+
+    manifest = _make_multi_language_index(
+        temp_storage,
+        tmp_path,
+        {
+            "src/api/main.py": "python",
+            "src/api/users.py": "python",
+            "src/api/__init__.py": "python",
+        },
+        {},
+        {},
+    )
+    (tmp_path / "src/api").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "src/api/main.py").write_text(
+        "from fastapi import FastAPI\nfrom . import users\napp = FastAPI()\napp.include_router(users.router)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "src/api/users.py").write_text(
+        "from fastapi import APIRouter\nrouter = APIRouter()\n", encoding="utf-8"
+    )
+    (tmp_path / "src/api/__init__.py").write_text("", encoding="utf-8")
+
+    build_and_write(temp_storage, manifest, temp_storage.index_dir, workspace_root=tmp_path)
+    _clear_graph_cache()
+
+    # Remove include_router e reconstrói incrementalmente
+    (tmp_path / "src/api/main.py").write_text("from fastapi import FastAPI\napp = FastAPI()\n", encoding="utf-8")
+    graph_path, _metadata = build_and_write_incremental(
+        index_path=temp_storage.index_dir,
+        manifest=manifest,
+        updated_chunks=[],
+        updated_file_paths={"src/api/main.py"},
+        workspace_root=tmp_path,
+    )
+    updated = json.loads(graph_path.read_text(encoding="utf-8"))
+    fw_edges = [e for e in updated["edges"] if e.get("origin") == "framework_heuristic"]
+    assert fw_edges == []
