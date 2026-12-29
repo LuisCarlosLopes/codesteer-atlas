@@ -7,6 +7,32 @@ projeto adota [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+### Added
+
+- **Reordenação lexical por segmentos de identificador e `project_tokens`** (`ranking.py`,
+  `ATLAS_RERANK_SEGMENTS`, default `"0"`): decompõe `camelCase`, `PascalCase`, `snake_case`,
+  `kebab-case`, `dot.notation`, caminhos e acrônimos (`HTTPServer` → `["http", "server"]`),
+  constrói vocabulário determinístico de segmentos (`build_name_segment_vocab`) e desvaloriza
+  tokens do nome do repositório derivados de `manifest.repos_indexed` com cache por `mtime`/tamanho
+  (`extract_project_name_tokens`, com fallback quando a query só contém tokens do projeto).
+- **Random-Walk-with-Restart / Personalized PageRank no braço estrutural** (`structural.py`,
+  `ATLAS_STRUCTURAL_MODE`, valores `"spreading"` | `"ppr"`, default `"spreading"`):
+  `personalized_pagerank` respeita `is_noise_hub` (tratando hubs de ruído e nós dangling por
+  teleporte às sementes) e `STRUCTURAL_MAX_NEIGHBORS_PER_NODE`, com parada por variação L1
+  `< STRUCTURAL_PPR_TOLERANCE`. Defaults `"0"` e `"spreading"` mantidos pelo Princípio III da
+  Constitution (medição em índice limpo de 2.583 chunks, `tests/eval/golden_queries.yaml`):
+  - Baseline v3 (`segments=0`, `structural=off`): MRR `0.4165`, Recall@5 `0.6071`
+    (`cross_file` `0.0400`/`0.2000`, `exact_symbol` `0.7000`/`1.0000`,
+    `natural` `0.0764`/`0.1250`, `partial_identifier` `0.7438`/`1.0000`).
+  - `ATLAS_RERANK_SEGMENTS=1` (`structural=off`): MRR `0.4197` (`+0.0032`), Recall@5 `0.5714`
+    (`-0.0357`); regrediu `cross_file` Recall@5 (`0.2000` → `0.0000`).
+  - `ATLAS_STRUCTURAL_MODE=spreading` (`--structural`): MRR `0.4405` (`+0.0240`), Recall@5 `0.6071`.
+  - `ATLAS_STRUCTURAL_MODE=ppr` (`--structural`): MRR `0.4260` (`-0.0145` vs `spreading`),
+    Recall@5 `0.6071`; melhorou `partial_identifier` (`+0.0104`), mas regrediu `natural`
+    (`0.1375` → `0.0764`) e latência (`31.31` → `48.15 ms`).
+  - Combinado (`segments=1`, `ppr`, `--structural`): MRR `0.4305` (`+0.0140` vs baseline),
+    Recall@5 `0.6071`.
+
 ### Fixed
 
 - O tokenizer embarcado preserva seus bytes no checkout Windows, evitando que
