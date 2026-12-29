@@ -9,6 +9,21 @@ projeto adota [Versionamento Semântico](https://semver.org/lang/pt-BR/).
 
 ### Added
 
+- **`scip-guard`** (`scip_guard.py`, `ATLAS_SCIP_GUARD="protect"|"strict"`,
+  `ATLAS_ALLOW_SCIP_DOWNGRADE`, `--allow-scip-downgrade`): protege cobertura SCIP
+  prévia (`calls` com `origin="scip"`) contra downgrade silencioso quando a
+  indexação atual roda com `ATLAS_SCIP` desligada ou falha (`toolchain_missing`,
+  `timeout`, `parse_failed`, `edges == 0`). Em `protect` preserva arestas cujos
+  extremos ainda existem no grafo; em `strict` preserva e bloqueia com erro
+  acionável (`ScipDowngradeError`, exit `1` no CLI). Exposto em `IndexStats` e
+  `atlas_status.scip_guard` quando presente em `graph.json`.
+- **CLI `atlas-census`** (`census.py`, registrado em `[project.scripts]`):
+  classifica o corpus por linguagem e tier de resolução (`treesitter`, `none`,
+  `scip_capable`), detecta ruído com heurísticas lineares O(N) (fixtures, código
+  gerado, bundles minificados e arquivos grandes/oversized) e gera/atualiza
+  `.atlasignore` de forma idempotente (`--json`, `--suggest-ignore`,
+  `--write-atlasignore`, `--dry-run`).
+
 - **Reordenação lexical por segmentos de identificador e `project_tokens`** (`ranking.py`,
   `ATLAS_RERANK_SEGMENTS`, default `"0"`): decompõe `camelCase`, `PascalCase`, `snake_case`,
   `kebab-case`, `dot.notation`, caminhos e acrônimos (`HTTPServer` → `["http", "server"]`),

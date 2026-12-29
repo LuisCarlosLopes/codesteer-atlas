@@ -560,6 +560,7 @@ def index_workspace(
     report_progress: bool = True,
     *,
     ctx=None,
+    allow_scip_downgrade: bool = False,
 ) -> IndexStats:
     """
     Núcleo reutilizável de indexação (DECISAO-005): varre o workspace (ou as
@@ -605,7 +606,99 @@ def index_workspace(
                 skipped_reason="reindex_in_progress",
             )
 
-        return _index_workspace_locked(workspace_path, index_path, paths, full, report_progress, ctx=ctx)
+        return _index_workspace_locked(
+            workspace_path,
+            index_path,
+            paths,
+            full,
+            report_progress,
+            ctx=ctx,
+            allow_scip_downgrade=allow_scip_downgrade,
+        )
+
+
+def _snapshot_previous_scip(index_path: Path) -> tuple[dict, List[dict]]:
+    """Lê o bloco `scip` e arestas `calls` SCIP antes que o rebuild reescreva o grafo."""
+    graph_path = index_path / GRAPH_FILENAME
+    if not graph_path.exists():
+        return {}, []
+    try:
+        previous_graph = load_graph(index_path)
+    except Exception:
+        return {}, []
+    prev_scip = dict(previous_graph.get("scip") or {})
+    prev_calls = [
+        dict(edge)
+        for edge in previous_graph.get("edges", [])
+        if edge.get("kind") == "calls" and edge.get("origin") == "scip"
+    ]
+    return prev_scip, prev_calls
+
+
+def _apply_scip_guard(
+    *,
+    index_path: Path,
+    previous_scip: dict,
+    previous_scip_edges: List[dict],
+    next_status: str,
+    next_edges: int,
+    head_sha: Optional[str],
+    allow_scip_downgrade: bool,
+) -> tuple[str, int, Optional[dict], Optional[str], Optional[str]]:
+    """Aplica `scip_guard` após a fase SCIP (ou quando `ATLAS_SCIP` está desligada)."""
+    from codesteer_atlas import scip_guard
+
+    decision = scip_guard.evaluate_scip_guard(
+        previous_scip,
+        next_status,
+        next_edges,
+        allow_downgrade=allow_scip_downgrade,
+    )
+    if decision.action == "none":
+        return next_status, next_edges, None, None, None
+
+    if decision.message:
+        print(f"[atlas] {decision.message}", file=sys.stderr)
+
+    if decision.preserve_edges:
+        graph_now = load_graph(index_path)
+        valid_node_ids = {node["id"] for node in graph_now.get("nodes", [])}
+        surviving = scip_guard.filter_surviving_scip_edges(previous_scip_edges, valid_node_ids)
+        _graph_path, metrics = apply_scip_result(
+            index_path=index_path,
+            call_edges=[],
+            status=scip_guard.SCIP_STATUS_PRESERVED,
+            head_sha=head_sha,
+            languages=previous_scip.get("languages", []),
+            preserve_previous_edges=surviving,
+            guard_status=decision.action,
+            guard_warning=decision.message,
+            preserved_head_sha=previous_scip.get("head_sha"),
+        )
+        if decision.action == "blocked":
+            raise scip_guard.ScipDowngradeError(
+                decision.message or "Downgrade SCIP bloqueado pelo scip-guard."
+            )
+        return (
+            scip_guard.SCIP_STATUS_PRESERVED,
+            len(surviving),
+            metrics,
+            decision.action,
+            decision.message,
+        )
+
+    # downgrade_allowed
+    _graph_path, metrics = apply_scip_result(
+        index_path=index_path,
+        call_edges=[],
+        status=next_status,
+        head_sha=head_sha,
+        languages=[],
+        guard_status=decision.action,
+        guard_warning=decision.message,
+        clear_scip=True,
+    )
+    return next_status, 0, metrics, decision.action, decision.message
 
 
 def _run_scip_phase(
@@ -614,9 +707,14 @@ def _run_scip_phase(
     manifest,
     graph_strategy: str,
     git_sha: Optional[str],
-) -> tuple[str, int, Optional[dict]]:
+    *,
+    previous_scip: Optional[dict] = None,
+    previous_scip_edges: Optional[List[dict]] = None,
+    allow_scip_downgrade: bool = False,
+) -> tuple[str, int, Optional[dict], Optional[str], Optional[str]]:
     """
-    Fase `scip` (§3.2 · DECISÃO-002). Devolve `(status, arestas, métricas do grafo)`.
+    Fase `scip` (§3.2 · DECISÃO-002). Devolve
+    `(status, arestas, métricas do grafo, scip_guard_status, scip_guard_message)`.
 
     @MindWhy: o import é preguiçoso porque `server.py` importa este módulo — pôr
     `scip_ingest` no topo o arrastaria para o caminho de import do servidor (Princípio V).
@@ -627,14 +725,55 @@ def _run_scip_phase(
     from codesteer_atlas import scip_ingest
 
     graph = load_graph(index_path)
-    previous = graph.get("scip") or {}
-    if graph_strategy != "full" and previous and previous.get("head_sha") == git_sha:
+    previous = dict(previous_scip) if previous_scip is not None else dict(graph.get("scip") or {})
+    prev_edges = (
+        list(previous_scip_edges)
+        if previous_scip_edges is not None
+        else [
+            dict(edge)
+            for edge in graph.get("edges", [])
+            if edge.get("kind") == "calls" and edge.get("origin") == "scip"
+        ]
+    )
+    if (
+        graph_strategy != "full"
+        and previous
+        and previous.get("head_sha") == git_sha
+        and previous.get("status") == scip_ingest.SCIP_STATUS_OK
+    ):
         preserved_status = str(previous.get("status", scip_ingest.SCIP_STATUS_OK))
-        return preserved_status, int(previous.get("edges", 0)), None
+        # Usa a contagem do grafo já atualizado (build_and_write_incremental derruba
+        # arestas `calls` de arquivos re-chunkados) em vez do snapshot pré-build.
+        surviving_edges = sum(
+            1 for edge in graph.get("edges", []) if edge.get("kind") == "calls"
+        )
+        return preserved_status, surviving_edges, None, None, None
 
     result = scip_ingest.ingest_workspace(
         workspace_path, manifest.languages_indexed, graph.get("nodes", [])
     )
+    if result.status == scip_ingest.SCIP_STATUS_OK and result.edges:
+        _graph_path, metrics = apply_scip_result(
+            index_path=index_path,
+            call_edges=result.edges,
+            status=result.status,
+            head_sha=git_sha,
+            languages=result.languages,
+        )
+        return result.status, len(result.edges), metrics, None, None
+
+    guarded_status, guarded_edges, guarded_metrics, guard_action, guard_msg = _apply_scip_guard(
+        index_path=index_path,
+        previous_scip=previous,
+        previous_scip_edges=prev_edges,
+        next_status=result.status,
+        next_edges=len(result.edges),
+        head_sha=git_sha,
+        allow_scip_downgrade=allow_scip_downgrade,
+    )
+    if guard_action is not None:
+        return guarded_status, guarded_edges, guarded_metrics, guard_action, guard_msg
+
     _graph_path, metrics = apply_scip_result(
         index_path=index_path,
         call_edges=result.edges,
@@ -642,7 +781,7 @@ def _run_scip_phase(
         head_sha=git_sha,
         languages=result.languages,
     )
-    return result.status, len(result.edges), metrics
+    return result.status, len(result.edges), metrics, None, None
 
 
 def _index_workspace_locked(
@@ -653,6 +792,7 @@ def _index_workspace_locked(
     report_progress: bool,
     *,
     ctx=None,
+    allow_scip_downgrade: bool = False,
 ) -> IndexStats:
     """
     Corpo da indexação executado sob `reindex_lock` (DECISAO-001). Mesma lógica
@@ -971,6 +1111,7 @@ def _index_workspace_locked(
     progress.tick("graph", 0, 1)
     phase_started_at = time.perf_counter()
     graph_strategy = "full"
+    previous_scip, previous_scip_edges = _snapshot_previous_scip(index_path)
     graph_metrics = {
         "graph_nodes": 0,
         "graph_edges": 0,
@@ -1014,26 +1155,84 @@ def _index_workspace_locked(
     # de invariante) e a fase é opcional; incluí-la mudaria o progresso de quem não a usa.
     scip_status = "disabled"
     scip_edges = 0
+    scip_guard_status: Optional[str] = None
+    scip_guard_message: Optional[str] = None
     if os.environ.get(SCIP_ENV_FLAG) == "1":
         phase_started_at = time.perf_counter()
         try:
-            scip_status, scip_edges, scip_metrics = _run_scip_phase(
+            (
+                scip_status,
+                scip_edges,
+                scip_metrics,
+                scip_guard_status,
+                scip_guard_message,
+            ) = _run_scip_phase(
                 workspace_path=workspace_path,
                 index_path=index_path,
                 manifest=manifest,
                 graph_strategy=graph_strategy,
                 git_sha=git_sha,
+                previous_scip=previous_scip,
+                previous_scip_edges=previous_scip_edges,
+                allow_scip_downgrade=allow_scip_downgrade,
             )
             if scip_metrics is not None:
                 graph_metrics = scip_metrics
         except Exception as e:
+            from codesteer_atlas.scip_guard import ScipDowngradeError
+
+            if isinstance(e, ScipDowngradeError):
+                raise
             print(f"[atlas] Falha na fase SCIP: {e}", file=sys.stderr)
             scip_status = "parse_failed"
+            guarded_status, guarded_edges, guarded_metrics, scip_guard_status, scip_guard_message = (
+                _apply_scip_guard(
+                    index_path=index_path,
+                    previous_scip=previous_scip,
+                    previous_scip_edges=previous_scip_edges,
+                    next_status="parse_failed",
+                    next_edges=0,
+                    head_sha=git_sha,
+                    allow_scip_downgrade=allow_scip_downgrade,
+                )
+            )
+            if guarded_metrics is not None:
+                graph_metrics = guarded_metrics
+            if scip_guard_status is not None:
+                scip_status, scip_edges = guarded_status, guarded_edges
         phase_durations_s["scip"] = round(time.perf_counter() - phase_started_at, 4)
         print(
             f"[atlas] Fase SCIP: {scip_status} ({scip_edges} arestas 'calls').",
             file=sys.stderr,
         )
+    elif previous_scip and (index_path / GRAPH_FILENAME).exists():
+        # Mesmo com ATLAS_SCIP desligada, protege cobertura SCIP real prévia
+        from codesteer_atlas.scip_guard import has_previous_scip_coverage
+
+        if has_previous_scip_coverage(previous_scip):
+            phase_started_at = time.perf_counter()
+            (
+                scip_status,
+                scip_edges,
+                guarded_metrics,
+                scip_guard_status,
+                scip_guard_message,
+            ) = _apply_scip_guard(
+                index_path=index_path,
+                previous_scip=previous_scip,
+                previous_scip_edges=previous_scip_edges,
+                next_status="disabled",
+                next_edges=0,
+                head_sha=git_sha,
+                allow_scip_downgrade=allow_scip_downgrade,
+            )
+            if guarded_metrics is not None:
+                graph_metrics = guarded_metrics
+            phase_durations_s["scip"] = round(time.perf_counter() - phase_started_at, 4)
+            print(
+                f"[atlas] Fase SCIP: {scip_status} ({scip_edges} arestas 'calls').",
+                file=sys.stderr,
+            )
 
     # Fase `history` (F5.1): roda DEPOIS do grafo e, como a fase SCIP, fica fora de
     # `_PHASE_WEIGHTS` — os pesos existentes somam 1.0 e a camada é opcional.
@@ -1124,6 +1323,8 @@ def _index_workspace_locked(
         graph_html_bytes=graph_metrics["graph_html_bytes"],
         scip_status=scip_status,
         scip_edges=scip_edges,
+        scip_guard_status=scip_guard_status,
+        scip_guard_message=scip_guard_message,
         git_history_status=git_history["status"],
         git_history_commits=int(history_state.get("commits", 0)),
         git_history_touches=int(history_state.get("touches", 0)),
@@ -1175,7 +1376,20 @@ def _index_workspace_locked(
     default=False,
     help="Suprime o progresso detalhado por fase durante a indexação.",
 )
-def cli(workspace: str, index_dir: str, full: bool, paths: tuple, quiet: bool):
+@click.option(
+    "--allow-scip-downgrade",
+    is_flag=True,
+    default=False,
+    help="Permite explicitamente descartar cobertura SCIP prévia (bypass do scip-guard).",
+)
+def cli(
+    workspace: str,
+    index_dir: str,
+    full: bool,
+    paths: tuple,
+    quiet: bool,
+    allow_scip_downgrade: bool,
+):
     """
     CLI fino que delega para `index_workspace()`: varredura recursiva de arquivos,
     parsing AST, geração de embeddings locais em lote (incremental por hash) e
@@ -1198,16 +1412,25 @@ def cli(workspace: str, index_dir: str, full: bool, paths: tuple, quiet: bool):
         click.echo("Modo: reindexação completa (--full)")
 
     try:
+        extra_kwargs = {"allow_scip_downgrade": True} if allow_scip_downgrade else {}
         stats = index_workspace(
             workspace_path,
             index_path,
             paths=paths_list,
             full=full,
             report_progress=not quiet,
+            **extra_kwargs,
         )
     except ValueError as e:
         click.echo(f"Erro: {e}", err=True)
         sys.exit(1)
+    except RuntimeError as e:
+        from codesteer_atlas.scip_guard import ScipDowngradeError
+
+        if isinstance(e, ScipDowngradeError):
+            click.echo(f"Erro: {e}", err=True)
+            sys.exit(1)
+        raise
 
     if stats.skipped_reason:
         click.echo("Reindex pulado: outro processo já está reindexando este índice.")

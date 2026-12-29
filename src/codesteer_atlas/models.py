@@ -285,6 +285,14 @@ class IndexStats(BaseModel):
         " timeout | parse_failed | ok)",
     )
     scip_edges: int = Field(0, description="Total de arestas `calls` ingeridas via SCIP")
+    scip_guard_status: Optional[str] = Field(
+        None,
+        description="Ação do scip-guard quando há cobertura SCIP prévia"
+        " (none | preserved_previous | blocked | downgrade_allowed)",
+    )
+    scip_guard_message: Optional[str] = Field(
+        None, description="Mensagem acionável emitida pelo scip-guard"
+    )
     brief_bytes: int = Field(0, description="Tamanho final de brief.json em bytes")
     brief_layers: int = Field(0, description="Total de camadas mantidas no brief")
     brief_entrypoints: int = Field(0, description="Total de entrypoints detectados no brief")

@@ -41,6 +41,7 @@ indexer = "codesteer_atlas.indexer:cli"
 server = "codesteer_atlas.server:main"
 atlas-index = "codesteer_atlas.indexer:cli"
 atlas-serve = "codesteer_atlas.server:main"
+atlas-census = "codesteer_atlas.census:cli"
 
 [build-system]
 requires = ["hatchling"]

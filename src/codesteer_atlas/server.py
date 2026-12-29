@@ -507,6 +507,31 @@ def _semantic_status(storage: StorageBackend, ctx: "Optional[Context]" = None, e
     }
 
 
+def _scip_guard_status_block(graph_path: Path) -> dict:
+    """Expõe `scip_guard` em `atlas_status` apenas quando presente em `graph.json`."""
+    if not graph_path.exists():
+        return {}
+    try:
+        with open(graph_path, "r", encoding="utf-8") as f:
+            scip = json.load(f).get("scip")
+    except Exception:
+        return {}
+    if not isinstance(scip, dict):
+        return {}
+    guard_status = scip.get("guard_status")
+    guard_warning = scip.get("guard_warning")
+    if not guard_status and scip.get("status") != "preserved_by_guard":
+        return {}
+    payload: dict = {"status": scip.get("status"), "edges": int(scip.get("edges", 0) or 0)}
+    if guard_status:
+        payload["guard_status"] = guard_status
+    if guard_warning:
+        payload["guard_warning"] = guard_warning
+    if scip.get("head_sha"):
+        payload["head_sha"] = scip.get("head_sha")
+    return {"scip_guard": payload}
+
+
 def _observability_status_block() -> dict:
     """
     Bloco `observability` de `atlas_status`: AUSENTE quando
@@ -547,6 +572,7 @@ def get_status_data(ctx: "Optional[Context]" = None) -> dict:
             "semantic": _semantic_status(storage, ctx),
             "relevance": relevance_status(),
             "context_optimization": context_optimization_status(),
+            **_scip_guard_status_block(graph_path),
             **_observability_status_block(),
         }
 
@@ -581,6 +607,7 @@ def get_status_data(ctx: "Optional[Context]" = None) -> dict:
             "semantic": _semantic_status(storage, ctx),
             "relevance": relevance_status(),
             "context_optimization": context_optimization_status(),
+            **_scip_guard_status_block(graph_path),
             **_observability_status_block(),
         }
     except Exception as e:
@@ -597,6 +624,7 @@ def get_status_data(ctx: "Optional[Context]" = None) -> dict:
             "semantic": _semantic_status(storage, ctx, e),
             "relevance": relevance_status(),
             "context_optimization": context_optimization_status(),
+            **_scip_guard_status_block(graph_path),
             **_observability_status_block(),
         }
 
@@ -1909,6 +1937,7 @@ def atlas_index(
     paths: Optional[list[str]] = None,
     full: bool = False,
     dry_run: bool = False,
+    allow_scip_downgrade: bool = False,
     ctx: "Context | None" = None,
 ) -> str:
     """
@@ -2043,7 +2072,8 @@ def atlas_index(
     )
 
     if full or not paths:
-        result = _spawn_index_subprocess(workspace_path, paths, full)
+        spawn_kwargs = {"allow_scip_downgrade": True} if allow_scip_downgrade else {}
+        result = _spawn_index_subprocess(workspace_path, paths, full, **spawn_kwargs)
 
         response = {
             "workspace": str(workspace_path),
@@ -2070,7 +2100,15 @@ def atlas_index(
 
         return json.dumps(response, separators=(",", ":"), ensure_ascii=False)
 
-    stats = index_workspace(workspace_path, INDEX_DIR_PATH, paths=paths, full=full, ctx=ctx)
+    index_kwargs = {"allow_scip_downgrade": True} if allow_scip_downgrade else {}
+    stats = index_workspace(
+        workspace_path,
+        INDEX_DIR_PATH,
+        paths=paths,
+        full=full,
+        ctx=ctx,
+        **index_kwargs,
+    )
 
     response = {
         "workspace": str(workspace_path),
@@ -2095,6 +2133,16 @@ def atlas_index(
         # sem interromper a indexação — omiti-la aqui seria degradação silenciosa.
         "scip_status": stats.scip_status,
         "scip_edges": stats.scip_edges,
+        **(
+            {"scip_guard_status": stats.scip_guard_status}
+            if getattr(stats, "scip_guard_status", None)
+            else {}
+        ),
+        **(
+            {"scip_guard_message": stats.scip_guard_message}
+            if getattr(stats, "scip_guard_message", None)
+            else {}
+        ),
         # Princípio VI: a fase histórica degrada (unavailable/partial/empty) sem
         # interromper a indexação estrutural
         "git_history_status": stats.git_history_status,
@@ -2169,7 +2217,11 @@ def _trim_background_reindex_log(log_path: Path) -> None:
 
 
 def _spawn_index_subprocess(
-    workspace_path: Path, paths: Optional[list[str]], full: bool
+    workspace_path: Path,
+    paths: Optional[list[str]],
+    full: bool,
+    *,
+    allow_scip_downgrade: bool = False,
 ) -> dict:
     """
     Inicia uma indexação em subprocesso separado (`codesteer_atlas.indexer` CLI),
@@ -2205,6 +2257,8 @@ def _spawn_index_subprocess(
     ]
     if full:
         cmd.append("--full")
+    if allow_scip_downgrade:
+        cmd.append("--allow-scip-downgrade")
     for p in paths or []:
         cmd.extend(["--paths", p])
 

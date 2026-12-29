@@ -532,3 +532,13 @@ EXPAND_CALLSITE_WINDOW_LINES = 28
 EXPAND_SKELETON_ENV_FLAG = "ATLAS_EXPAND_SKELETON"
 SECRET_REDACTION_MARKER = "[REDACTED_SECRET]"
 CONTEXT_POLYMORPHIC_LIMIT = 8
+
+# ---------------------------------------------------------------------------
+# v4.0 — scip-guard (2.4.2) e atlas-census (2.4.3)
+# ---------------------------------------------------------------------------
+
+SCIP_GUARD_ENV_FLAG = "ATLAS_SCIP_GUARD"
+SCIP_ALLOW_DOWNGRADE_ENV_FLAG = "ATLAS_ALLOW_SCIP_DOWNGRADE"
+CENSUS_LARGE_DATA_BYTES = 100 * 1024
+CENSUS_MINIFIED_LINE_CHARS = 500
+CENSUS_SAMPLE_BYTES = 4096
