@@ -211,12 +211,15 @@ def test_extract_project_name_tokens():
     assert extract_project_name_tokens("") == frozenset()
 
 
-def test_rerank_segments_enabled_default_desligado_e_valores_verdadeiros():
+def test_rerank_segments_enabled_default_desligado_e_valores_verdadeiros(capsys):
     assert rerank_segments_enabled({}) is False
+    assert rerank_segments_enabled({"ATLAS_RERANK_SEGMENTS": ""}) is False
     assert rerank_segments_enabled({"ATLAS_RERANK_SEGMENTS": "0"}) is False
     assert rerank_segments_enabled({"ATLAS_RERANK_SEGMENTS": "false"}) is False
-    for val in ("1", "true", "TRUE", "yes", "on"):
+    for val in ("1", "true", "TRUE"):
         assert rerank_segments_enabled({"ATLAS_RERANK_SEGMENTS": val}) is True
+    assert rerank_segments_enabled({"ATLAS_RERANK_SEGMENTS": "invalido"}) is False
+    assert "inválido" in capsys.readouterr().err
 
 
 def test_query_terms_remove_project_tokens_com_fallback():
@@ -261,4 +264,32 @@ def test_rerank_com_project_tokens_ignora_ruido_do_nome_do_repo():
     assert (
         rerank([ruido, alvo], "codesteer_search_hybrid", use_segments=True, project_tokens=project_tokens)[0]
         is alvo
+    )
+
+
+def test_rerank_preserva_caixa_da_query_camel_pascal_e_acronimos():
+    ruido = _result(scope_name="other_handler", content="nada", score=0.9)
+
+    alvo_user = _result(scope_name="get_user_by_id", content="def fn(): pass", score=0.2)
+    assert rerank([ruido, alvo_user], "userId", use_segments=False)[0] is ruido
+    assert rerank([ruido, alvo_user], "userId", use_segments=True)[0] is alvo_user
+
+    alvo_http = _result(scope_name="http_server", content="def fn(): pass", score=0.2)
+    assert rerank([ruido, alvo_http], "HTTPServer", use_segments=False)[0] is ruido
+    assert rerank([ruido, alvo_http], "HTTPServer", use_segments=True)[0] is alvo_http
+
+    alvo_http_class = _result(scope_name="HTTPServer", content="class HTTPServer: pass", score=0.2)
+    assert rerank([ruido, alvo_http_class], "HTTPServer", use_segments=True)[0] is alvo_http_class
+
+    ruido_repo = _result(scope_name="codesteer_banner", content="banner", score=0.9)
+    alvo_search = _result(scope_name="search_hybrid", content="def fn(): pass", score=0.2)
+    tokens = frozenset({"codesteer", "atlas"})
+    assert (
+        rerank(
+            [ruido_repo, alvo_search],
+            "codesteerSearchHybrid",
+            use_segments=True,
+            project_tokens=tokens,
+        )[0]
+        is alvo_search
     )

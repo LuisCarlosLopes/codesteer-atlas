@@ -251,25 +251,31 @@ class StorageBackend:
         self.db_path = self.index_dir / "lancedb"
         self.manifest_path = self.index_dir / "manifest.json"
         self.history_pointer_path = self.index_dir / GIT_HISTORY_POINTER_FILENAME
-        self._project_tokens_cache_key: Optional[tuple[int, int]] = None
-        self._project_tokens_cache: frozenset[str] = frozenset()
+        self._project_tokens_cache: tuple[Optional[tuple[int, int]], frozenset[str]] = (
+            None,
+            frozenset(),
+        )
 
     def _get_project_tokens(self) -> frozenset[str]:
-        """Deriva tokens de `manifest.repos_indexed` com cache por mtime/tamanho."""
+        """Deriva tokens de `manifest.repos_indexed` com cache atômico por mtime/tamanho."""
         try:
             stat = self.manifest_path.stat()
             cache_key = (stat.st_mtime_ns, stat.st_size)
-            if self._project_tokens_cache_key == cache_key:
-                return self._project_tokens_cache
+            cached_key, cached_tokens = self._project_tokens_cache
+            if cached_key == cache_key:
+                return cached_tokens
             manifest = self.get_manifest()
             tokens: set[str] = set()
             for repo_name in manifest.repos_indexed:
                 tokens.update(extract_project_name_tokens(repo_name))
-            cached = frozenset(tokens)
-            self._project_tokens_cache_key = cache_key
-            self._project_tokens_cache = cached
-            return cached
-        except Exception:
+            result = frozenset(tokens)
+            self._project_tokens_cache = (cache_key, result)
+            return result
+        except (OSError, ValueError) as exc:
+            print(
+                f"[atlas] Não foi possível derivar project_tokens ({type(exc).__name__}: {exc}).",
+                file=sys.stderr,
+            )
             return frozenset()
 
     def _rerank_lexical(self, pool: List[SearchResult], query_text: str) -> List[SearchResult]:

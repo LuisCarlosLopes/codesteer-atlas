@@ -16,6 +16,7 @@ de `rationale.py` e `markdown_links.py`.
 
 import os
 import re
+import sys
 from collections import defaultdict
 from typing import AbstractSet, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set
 
@@ -53,7 +54,8 @@ _WHITESPACE = re.compile(r"\s+")
 _NON_ALNUM = re.compile(r"[^0-9A-Za-zÀ-ÖØ-öø-ÿ]+")
 _ACRONYM_BOUNDARY = re.compile(r"([A-ZÀ-ÖØ-Þ]+)([A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ])")
 _CAMEL_BOUNDARY = re.compile(r"([a-zà-öø-ÿ0-9])([A-ZÀ-ÖØ-Þ])")
-_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+_TRUE_VALUES = frozenset({"1", "true"})
+_VALID_BOOL_VALUES = frozenset({"", "0", "1", "true", "false"})
 
 # Pontuação aparada das bordas de cada token antes da comparação com a stoplist.
 _TOKEN_TRIM = "_-.,:;()[]{}\"'`"
@@ -120,7 +122,13 @@ def extract_project_name_tokens(repo_name: str) -> FrozenSet[str]:
 def rerank_segments_enabled(environ: Optional[Mapping[str, str]] = None) -> bool:
     """Lê `ATLAS_RERANK_SEGMENTS` (desligado por padrão até validação sem regressão)."""
     env = environ if environ is not None else os.environ
-    raw = str(env.get(RERANK_SEGMENTS_ENV_FLAG, "0") or "0").strip().lower()
+    raw = str(env.get(RERANK_SEGMENTS_ENV_FLAG, "") or "").strip().lower()
+    if raw not in _VALID_BOOL_VALUES:
+        print(
+            f"[atlas] {RERANK_SEGMENTS_ENV_FLAG}={raw!r} inválido; usando '0'.",
+            file=sys.stderr,
+        )
+        return False
     return raw in _TRUE_VALUES
 
 
@@ -225,13 +233,18 @@ def segment_boost(
     *,
     project_tokens: Optional[AbstractSet[str]] = None,
     name_vocab: Optional[AbstractSet[str]] = None,
+    query_segments: Optional[Sequence[str]] = None,
     weight: float = RERANK_SEGMENT_WEIGHT,
 ) -> float:
     """Fração de segmentos da query que casam exatamente segmentos de `scope_name`."""
-    if not terms or not scope_name:
+    if not scope_name:
         return 0.0
 
-    q_segments = _query_segments(terms, project_tokens=project_tokens)
+    q_segments = (
+        list(query_segments)
+        if query_segments is not None
+        else _query_segments(terms, project_tokens=project_tokens)
+    )
     if not q_segments:
         return 0.0
 
@@ -255,6 +268,7 @@ def title_boost(
     use_segments: bool = False,
     project_tokens: Optional[AbstractSet[str]] = None,
     name_vocab: Optional[AbstractSet[str]] = None,
+    query_segments: Optional[Sequence[str]] = None,
 ) -> float:
     """Fração dos termos da query presentes no nome do símbolo, ponderada por tipo."""
     if not terms or not scope_name:
@@ -271,6 +285,7 @@ def title_boost(
             is_code,
             project_tokens=project_tokens,
             name_vocab=name_vocab,
+            query_segments=query_segments,
         )
     return boost
 
@@ -337,6 +352,7 @@ def score_result(
     use_segments: bool = False,
     project_tokens: Optional[AbstractSet[str]] = None,
     name_vocab: Optional[AbstractSet[str]] = None,
+    query_segments: Optional[Sequence[str]] = None,
 ) -> float:
     """Boost total de reordenação de um candidato. Zero quando não há termos úteis."""
     if not terms:
@@ -353,6 +369,7 @@ def score_result(
             use_segments=use_segments,
             project_tokens=project_tokens,
             name_vocab=name_vocab,
+            query_segments=query_segments,
         )
         + proximity_boost(body, terms)
         + phrase_boost(body, terms)
@@ -377,7 +394,8 @@ def rerank(
     carrega mais sinal do que a intuição sugere, inclusive em linguagem natural.
 
     Quando `ATLAS_RERANK_SEGMENTS=1` (ou `use_segments=True`), soma o bônus por
-    segmentos de identificador e desvaloriza `project_tokens` (com fallback).
+    segmentos de identificador (preservando caixa original da query para dividir
+    `camelCase`/`PascalCase`/acrônimos) e desvaloriza `project_tokens` (com fallback).
     Recebe e devolve `SearchResult`, mas depende apenas dos atributos —
     deliberadamente não importa `models`, para manter o módulo livre de
     dependência de esquema.
@@ -388,6 +406,16 @@ def rerank(
     if not terms or not results:
         return results
 
+    raw_tokens = (
+        [t.strip(_TOKEN_TRIM) for t in _WHITESPACE.split(query.strip()) if t]
+        if segments_on
+        else []
+    )
+    query_segments = (
+        _query_segments(raw_tokens, project_tokens=effective_project_tokens)
+        if segments_on
+        else None
+    )
     name_vocab = (
         build_name_segment_vocab(r.scope_name for r in results) if segments_on else None
     )
@@ -403,6 +431,7 @@ def rerank(
                 use_segments=segments_on,
                 project_tokens=effective_project_tokens,
                 name_vocab=name_vocab,
+                query_segments=query_segments,
             ),
             r.score,
             index,

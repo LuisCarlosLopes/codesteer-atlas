@@ -174,8 +174,11 @@ def personalized_pagerank(
             for seed_id in seeds:
                 next_scores[seed_id] = next_scores.get(seed_id, 0.0) + bonus
 
-        all_ids = set(scores.keys()) | set(next_scores.keys())
-        delta = sum(abs(next_scores.get(nid, 0.0) - scores.get(nid, 0.0)) for nid in all_ids)
+        delta = sum(
+            abs(new_mass - scores.get(nid, 0.0)) for nid, new_mass in next_scores.items()
+        ) + sum(
+            abs(old_mass) for nid, old_mass in scores.items() if nid not in next_scores
+        )
         scores = next_scores
         if delta < tolerance:
             break
