@@ -31,11 +31,15 @@ from codesteer_atlas.models import (
     SearchOutcome,
     SearchResult,
 )
-from codesteer_atlas.ranking import rerank
+from codesteer_atlas.ranking import (
+    extract_project_name_tokens,
+    rerank,
+    rerank_segments_enabled,
+)
 from codesteer_atlas.rationale import decode_references_json, encode_references_json
 from codesteer_atlas.relevance import new_usage, order_by_relevance, resolve_config, try_rerank
 from codesteer_atlas.semantic import semantic_enabled, semantic_index_state
-from codesteer_atlas.structural import node_id_for, spreading_activation
+from codesteer_atlas.structural import node_id_for, rank_structural
 
 
 def _rerank_enabled() -> bool:
@@ -247,6 +251,36 @@ class StorageBackend:
         self.db_path = self.index_dir / "lancedb"
         self.manifest_path = self.index_dir / "manifest.json"
         self.history_pointer_path = self.index_dir / GIT_HISTORY_POINTER_FILENAME
+        self._project_tokens_cache_key: Optional[tuple[int, int]] = None
+        self._project_tokens_cache: frozenset[str] = frozenset()
+
+    def _get_project_tokens(self) -> frozenset[str]:
+        """Deriva tokens de `manifest.repos_indexed` com cache por mtime/tamanho."""
+        try:
+            stat = self.manifest_path.stat()
+            cache_key = (stat.st_mtime_ns, stat.st_size)
+            if self._project_tokens_cache_key == cache_key:
+                return self._project_tokens_cache
+            manifest = self.get_manifest()
+            tokens: set[str] = set()
+            for repo_name in manifest.repos_indexed:
+                tokens.update(extract_project_name_tokens(repo_name))
+            cached = frozenset(tokens)
+            self._project_tokens_cache_key = cache_key
+            self._project_tokens_cache = cached
+            return cached
+        except Exception:
+            return frozenset()
+
+    def _rerank_lexical(self, pool: List[SearchResult], query_text: str) -> List[SearchResult]:
+        if rerank_segments_enabled():
+            return rerank(
+                pool,
+                query_text,
+                use_segments=True,
+                project_tokens=self._get_project_tokens(),
+            )
+        return rerank(pool, query_text)
 
     def _chunk_to_row(self, chunk: CodeChunk) -> Dict[str, Any]:
         row = chunk.model_dump()
@@ -678,7 +712,7 @@ class StorageBackend:
         if _rerank_enabled():
             # @MindDecision: o Jev refina a ordem lexical — quem ele não avalia com
             # confiança fica onde o rerank local o pôs, não na posição RRF crua.
-            base = rerank(pool, query_text) if resolve_config().enabled else pool
+            base = self._rerank_lexical(pool, query_text) if resolve_config().enabled else pool
             reranked = try_rerank(base, query_text, warnings, usage)
             if reranked is None:
                 pool = self._rerank_pool(pool, query_text, warnings)
@@ -727,7 +761,7 @@ class StorageBackend:
         fuse: Callable[[List[Dict[str, Any]], str], None],
         warnings: List[str],
     ) -> None:
-        # @MindFlow: load_graph → sementes RRF → spreading_activation → _fuse("graph")
+        # @MindFlow: load_graph → sementes RRF → rank_structural → _fuse("graph")
         # @MindRisk: junção chunk↔nó só em memória; chunk fora do pool nunca é materializado
         """Acrescenta o braço `graph` à fusão; grafo ausente vira aviso e no-op."""
         try:
@@ -752,7 +786,7 @@ class StorageBackend:
             node_id_for(items_by_id[chunk_id])
             for chunk_id in sorted_ids[:STRUCTURAL_SEED_TOP_N]
         ]
-        ranked_node_ids = spreading_activation(
+        ranked_node_ids = rank_structural(
             graph, seed_node_ids, chunk_id_by_node.keys()
         )
 
@@ -771,7 +805,7 @@ class StorageBackend:
         """Escolhe lexical vs cross-encoder; falha do CE cai no lexical com aviso."""
         model_name = os.environ.get(RERANK_MODEL_ENV_FLAG)
         if not model_name:
-            return rerank(pool, query_text)
+            return self._rerank_lexical(pool, query_text)
 
         try:
             from codesteer_atlas.reranker import CrossEncoderReranker
@@ -784,7 +818,7 @@ class StorageBackend:
                 "reordenação degradada para ranking lexical.",
                 file=sys.stderr,
             )
-            return rerank(pool, query_text)
+            return self._rerank_lexical(pool, query_text)
 
     def get_symbols(self) -> List[Dict[str, Any]]:
         """

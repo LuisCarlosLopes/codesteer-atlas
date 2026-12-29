@@ -13,12 +13,17 @@ from codesteer_atlas.ranking import (
     PHRASE_BOOST_CAP,
     TITLE_WEIGHT_CODE,
     TITLE_WEIGHT_PROSE,
+    build_name_segment_vocab,
+    extract_project_name_tokens,
     fold,
     min_span,
     phrase_boost,
     proximity_boost,
     query_terms,
     rerank,
+    rerank_segments_enabled,
+    segment_boost,
+    split_identifier_segments,
     title_boost,
 )
 
@@ -176,3 +181,84 @@ def test_rerank_devolve_entrada_quando_query_sem_termos_uteis():
 
 def test_rerank_lista_vazia():
     assert rerank([], "qualquer") == []
+
+
+# ── split_identifier_segments / vocab / project tokens (2.4.4) ───────────────
+
+
+def test_split_identifier_segments_decomposicao_completa():
+    assert split_identifier_segments("HTTPServer") == ["http", "server"]
+    assert split_identifier_segments("getUserById") == ["get", "user", "by", "id"]
+    assert split_identifier_segments("scip_ingest") == ["scip", "ingest"]
+    assert split_identifier_segments("codesteer-atlas.search/v2") == [
+        "codesteer",
+        "atlas",
+        "search",
+        "v2",
+    ]
+    assert split_identifier_segments("resolveÍndice") == ["resolve", "indice"]
+    assert split_identifier_segments("") == []
+
+
+def test_build_name_segment_vocab_deterministico_e_filtra_curtos():
+    vocab = build_name_segment_vocab(["getUserById", "HTTPServer", "a_b_fn"])
+    assert vocab == {"get", "user", "by", "id", "http", "server", "fn"}
+
+
+def test_extract_project_name_tokens():
+    assert extract_project_name_tokens("codesteer-atlas") == frozenset({"codesteer", "atlas"})
+    assert extract_project_name_tokens("MyHTTPService") == frozenset({"my", "http", "service"})
+    assert extract_project_name_tokens("") == frozenset()
+
+
+def test_rerank_segments_enabled_default_desligado_e_valores_verdadeiros():
+    assert rerank_segments_enabled({}) is False
+    assert rerank_segments_enabled({"ATLAS_RERANK_SEGMENTS": "0"}) is False
+    assert rerank_segments_enabled({"ATLAS_RERANK_SEGMENTS": "false"}) is False
+    for val in ("1", "true", "TRUE", "yes", "on"):
+        assert rerank_segments_enabled({"ATLAS_RERANK_SEGMENTS": val}) is True
+
+
+def test_query_terms_remove_project_tokens_com_fallback():
+    tokens = frozenset({"codesteer", "atlas"})
+    assert query_terms("codesteer atlas search_hybrid", project_tokens=tokens) == ["search_hybrid"]
+    # Fallback quando a query contém apenas tokens do projeto: não zera termos
+    assert query_terms("codesteer atlas", project_tokens=tokens) == ["codesteer", "atlas"]
+
+
+def test_segment_boost_casa_convencoes_diferentes_e_respeita_vocab():
+    boost = segment_boost("getUserById", ["user_id"], is_code=True)
+    assert boost > 0.0
+    assert segment_boost("HTTPServer", ["http_server"], is_code=True) == pytest.approx(0.25)
+    assert segment_boost("HTTPServer", ["http_server"], is_code=False) == pytest.approx(0.125)
+    assert segment_boost("HTTPServer", ["http_server"], is_code=True, name_vocab={"other"}) == 0.0
+    assert segment_boost("other_fn", ["http_server"], is_code=True) == 0.0
+
+
+def test_title_boost_com_e_sem_segmentos():
+    sem = title_boost("getUserById", ["user_id"], is_code=True, use_segments=False)
+    com = title_boost("getUserById", ["user_id"], is_code=True, use_segments=True)
+    assert sem == 0.0
+    assert com > 0.0
+
+
+def test_rerank_com_segmentos_promove_identificador_em_outra_convencao(monkeypatch):
+    ruido = _result(scope_name="other_handler", content="nada", score=0.9)
+    alvo = _result(scope_name="getUserById", content="def fn(): pass", score=0.2)
+
+    monkeypatch.setenv("ATLAS_RERANK_SEGMENTS", "0")
+    assert rerank([ruido, alvo], "user_id")[0] is ruido
+
+    monkeypatch.setenv("ATLAS_RERANK_SEGMENTS", "1")
+    assert rerank([ruido, alvo], "user_id")[0] is alvo
+
+
+def test_rerank_com_project_tokens_ignora_ruido_do_nome_do_repo():
+    ruido = _result(scope_name="codesteer_banner", content="banner", score=0.9)
+    alvo = _result(scope_name="search_hybrid", content="def search_hybrid(): pass", score=0.2)
+    project_tokens = extract_project_name_tokens("codesteer-atlas")
+
+    assert (
+        rerank([ruido, alvo], "codesteer_search_hybrid", use_segments=True, project_tokens=project_tokens)[0]
+        is alvo
+    )

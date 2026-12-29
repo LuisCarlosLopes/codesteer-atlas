@@ -14,11 +14,16 @@ comportamento de ranking seja testável sem construir um índice, no mesmo padr�
 de `rationale.py` e `markdown_links.py`.
 """
 
+import os
 import re
 from collections import defaultdict
-from typing import Dict, List, Optional, Sequence
+from typing import AbstractSet, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Set
 
-from codesteer_atlas.config import QUERY_STOPWORDS
+from codesteer_atlas.config import (
+    QUERY_STOPWORDS,
+    RERANK_SEGMENT_WEIGHT,
+    RERANK_SEGMENTS_ENV_FLAG,
+)
 
 # Peso do casamento no nome do símbolo. Código pesa mais que prosa: `scope_name`
 # de código é o identificador em si (sinal altíssimo), enquanto em markdown é um
@@ -45,6 +50,10 @@ MIN_TERM_LEN = 2
 PROSE_LANGUAGES = frozenset({"markdown", "text"})
 
 _WHITESPACE = re.compile(r"\s+")
+_NON_ALNUM = re.compile(r"[^0-9A-Za-zÀ-ÖØ-öø-ÿ]+")
+_ACRONYM_BOUNDARY = re.compile(r"([A-ZÀ-ÖØ-Þ]+)([A-ZÀ-ÖØ-Þ][a-zà-öø-ÿ])")
+_CAMEL_BOUNDARY = re.compile(r"([a-zà-öø-ÿ0-9])([A-ZÀ-ÖØ-Þ])")
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 
 # Pontuação aparada das bordas de cada token antes da comparação com a stoplist.
 _TOKEN_TRIM = "_-.,:;()[]{}\"'`"
@@ -66,15 +75,86 @@ def _normalize_token(token: str) -> str:
     return fold(token).strip(_TOKEN_TRIM)
 
 
+def split_identifier_segments(text: str) -> List[str]:
+    """
+    Decompõe identificadores e caminhos em segmentos normalizados.
+
+    Trata camelCase, PascalCase, snake_case, kebab-case, dot.notation e
+    acrônimos antes de aplicar `fold()` para preservar transições de caixa.
+    """
+    if not text:
+        return []
+
+    segments: List[str] = []
+    for chunk in _NON_ALNUM.split(text):
+        if not chunk:
+            continue
+        separated = _ACRONYM_BOUNDARY.sub(r"\1 \2", chunk)
+        separated = _CAMEL_BOUNDARY.sub(r"\1 \2", separated)
+        for part in separated.split():
+            folded = fold(part)
+            if folded:
+                segments.append(folded)
+    return segments
 
 
+def build_name_segment_vocab(scope_names: Iterable[str]) -> Set[str]:
+    """Constrói o vocabulário determinístico de segmentos dos nomes de símbolos."""
+    vocab: Set[str] = set()
+    for name in scope_names:
+        for segment in split_identifier_segments(name):
+            if len(segment) >= MIN_TERM_LEN:
+                vocab.add(segment)
+    return vocab
 
-def query_terms(query: str) -> List[str]:
+
+def extract_project_name_tokens(repo_name: str) -> FrozenSet[str]:
+    """Extrai tokens do nome do repositório (ex.: `codesteer-atlas` -> `{codesteer, atlas}`)."""
+    if not repo_name:
+        return frozenset()
+    return frozenset(
+        seg for seg in split_identifier_segments(repo_name) if len(seg) >= MIN_TERM_LEN
+    )
+
+
+def rerank_segments_enabled(environ: Optional[Mapping[str, str]] = None) -> bool:
+    """Lê `ATLAS_RERANK_SEGMENTS` (desligado por padrão até validação sem regressão)."""
+    env = environ if environ is not None else os.environ
+    raw = str(env.get(RERANK_SEGMENTS_ENV_FLAG, "0") or "0").strip().lower()
+    return raw in _TRUE_VALUES
+
+
+def _query_segments(
+    terms: Sequence[str],
+    project_tokens: Optional[AbstractSet[str]] = None,
+) -> List[str]:
+    """Expande termos em segmentos únicos, podando stopwords e tokens do projeto com fallback."""
+    raw: List[str] = []
+    for term in terms:
+        for segment in split_identifier_segments(term):
+            if len(segment) >= MIN_TERM_LEN:
+                raw.append(segment)
+    raw = list(dict.fromkeys(raw))
+    if not raw:
+        return []
+
+    without_stops = [seg for seg in raw if seg not in QUERY_STOPWORDS]
+    base = without_stops or raw
+    if not project_tokens:
+        return base
+    without_project = [seg for seg in base if seg not in project_tokens]
+    return without_project or base
+
+
+def query_terms(
+    query: str,
+    project_tokens: Optional[AbstractSet[str]] = None,
+) -> List[str]:
     """
     Termos normalizados usados pelos boosts de reordenação.
 
     Se a poda zerar a lista, devolve os termos originais — sem esse fallback o rerank
-    viraria no-op silencioso em queries feitas só de termos genéricos.
+    viraria no-op silencioso em queries feitas só de termos genéricos ou do nome do repo.
     """
     raw = [_normalize_token(t) for t in _WHITESPACE.split(query.strip()) if t]
     raw = [t for t in raw if len(t) >= MIN_TERM_LEN]
@@ -82,7 +162,11 @@ def query_terms(query: str) -> List[str]:
         return []
 
     meaningful = [t for t in raw if t not in QUERY_STOPWORDS]
-    return meaningful or raw
+    base = meaningful or raw
+    if not project_tokens:
+        return base
+    without_project = [t for t in base if t not in project_tokens]
+    return without_project or base
 
 
 def _all_positions(haystack: str, needle: str) -> List[int]:
@@ -134,18 +218,61 @@ def min_span(position_lists: Sequence[Sequence[int]]) -> Optional[int]:
     return best
 
 
-def title_boost(scope_name: str, terms: Sequence[str], is_code: bool) -> float:
+def segment_boost(
+    scope_name: str,
+    terms: Sequence[str],
+    is_code: bool,
+    *,
+    project_tokens: Optional[AbstractSet[str]] = None,
+    name_vocab: Optional[AbstractSet[str]] = None,
+    weight: float = RERANK_SEGMENT_WEIGHT,
+) -> float:
+    """Fração de segmentos da query que casam exatamente segmentos de `scope_name`."""
+    if not terms or not scope_name:
+        return 0.0
+
+    q_segments = _query_segments(terms, project_tokens=project_tokens)
+    if not q_segments:
+        return 0.0
+
+    if name_vocab is not None and not any(seg in name_vocab for seg in q_segments):
+        return 0.0
+
+    scope_segments = set(split_identifier_segments(scope_name))
+    hits = sum(1 for seg in q_segments if seg in scope_segments)
+    if hits == 0:
+        return 0.0
+
+    effective_weight = weight if is_code else weight * (TITLE_WEIGHT_PROSE / TITLE_WEIGHT_CODE)
+    return effective_weight * (hits / len(q_segments))
+
+
+def title_boost(
+    scope_name: str,
+    terms: Sequence[str],
+    is_code: bool,
+    *,
+    use_segments: bool = False,
+    project_tokens: Optional[AbstractSet[str]] = None,
+    name_vocab: Optional[AbstractSet[str]] = None,
+) -> float:
     """Fração dos termos da query presentes no nome do símbolo, ponderada por tipo."""
     if not terms or not scope_name:
         return 0.0
 
     folded = fold(scope_name)
     hits = sum(1 for t in terms if t in folded)
-    if hits == 0:
-        return 0.0
-
     weight = TITLE_WEIGHT_CODE if is_code else TITLE_WEIGHT_PROSE
-    return weight * (hits / len(terms))
+    boost = weight * (hits / len(terms)) if hits > 0 else 0.0
+    if use_segments:
+        boost += segment_boost(
+            scope_name,
+            terms,
+            is_code,
+            project_tokens=project_tokens,
+            name_vocab=name_vocab,
+        )
+    return boost
 
 
 def proximity_boost(content: str, terms: Sequence[str]) -> float:
@@ -206,6 +333,10 @@ def score_result(
     language: str,
     content: Optional[str],
     terms: Sequence[str],
+    *,
+    use_segments: bool = False,
+    project_tokens: Optional[AbstractSet[str]] = None,
+    name_vocab: Optional[AbstractSet[str]] = None,
 ) -> float:
     """Boost total de reordenação de um candidato. Zero quando não há termos úteis."""
     if not terms:
@@ -215,13 +346,26 @@ def score_result(
     body = content or ""
 
     return (
-        title_boost(scope_name, terms, is_code)
+        title_boost(
+            scope_name,
+            terms,
+            is_code,
+            use_segments=use_segments,
+            project_tokens=project_tokens,
+            name_vocab=name_vocab,
+        )
         + proximity_boost(body, terms)
         + phrase_boost(body, terms)
     )
 
 
-def rerank(results: List, query: str) -> List:
+def rerank(
+    results: List,
+    query: str,
+    *,
+    use_segments: Optional[bool] = None,
+    project_tokens: Optional[AbstractSet[str]] = None,
+) -> List:
     """
     Reordena candidatos já fundidos pelo RRF, do maior boost para o menor, usando o
     score RRF como desempate.
@@ -232,17 +376,34 @@ def rerank(results: List, query: str) -> List:
     (MRR total 0.565 e 0.550 contra 0.605). O casamento literal em nome de símbolo
     carrega mais sinal do que a intuição sugere, inclusive em linguagem natural.
 
+    Quando `ATLAS_RERANK_SEGMENTS=1` (ou `use_segments=True`), soma o bônus por
+    segmentos de identificador e desvaloriza `project_tokens` (com fallback).
     Recebe e devolve `SearchResult`, mas depende apenas dos atributos —
     deliberadamente não importa `models`, para manter o módulo livre de
     dependência de esquema.
     """
-    terms = query_terms(query)
+    segments_on = rerank_segments_enabled() if use_segments is None else use_segments
+    effective_project_tokens = project_tokens if segments_on else None
+    terms = query_terms(query, project_tokens=effective_project_tokens)
     if not terms or not results:
         return results
 
+    name_vocab = (
+        build_name_segment_vocab(r.scope_name for r in results) if segments_on else None
+    )
+
     scored = [
         (
-            score_result(r.scope_name, r.scope_type, r.language, r.content, terms),
+            score_result(
+                r.scope_name,
+                r.scope_type,
+                r.language,
+                r.content,
+                terms,
+                use_segments=segments_on,
+                project_tokens=effective_project_tokens,
+                name_vocab=name_vocab,
+            ),
             r.score,
             index,
             r,

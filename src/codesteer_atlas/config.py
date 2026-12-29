@@ -497,3 +497,18 @@ def resolve_git_history_window(
             f"A janela histórica aceita de 1 a {GIT_HISTORY_MAX_MONTHS} meses."
         )
     return commits, months
+
+
+# ---------------------------------------------------------------------------
+# v4.0 — ranking por segmentos de identificador (2.4.4) e PPR estrutural (2.4.6)
+# Adicionado ao final para minimizar conflitos com branches paralelas; defaults
+# conservadores até medição por classe no golden set (Princípio III).
+# ---------------------------------------------------------------------------
+
+RERANK_SEGMENTS_ENV_FLAG = "ATLAS_RERANK_SEGMENTS"
+RERANK_SEGMENT_WEIGHT = 0.25
+
+STRUCTURAL_MODE_ENV_FLAG = "ATLAS_STRUCTURAL_MODE"
+STRUCTURAL_PPR_ALPHA = 0.25
+STRUCTURAL_PPR_ITERATIONS = 25
+STRUCTURAL_PPR_TOLERANCE = 1e-6

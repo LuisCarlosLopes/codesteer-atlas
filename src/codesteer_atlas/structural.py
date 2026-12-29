@@ -7,7 +7,9 @@ predicado de ruído da expansão; F1 reutiliza depois nos rankings de hub
 (DECISÃO-002). Mantido puro no padrão de `ranking.py`.
 """
 
-from typing import Dict, Iterable, List, Sequence, Set
+import os
+import sys
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set
 
 from codesteer_atlas.config import (
     GRAPH_NOISE_LABELS,
@@ -15,9 +17,14 @@ from codesteer_atlas.config import (
     STRUCTURAL_HUB_DEGREE_CEILING,
     STRUCTURAL_MAX_HOPS,
     STRUCTURAL_MAX_NEIGHBORS_PER_NODE,
+    STRUCTURAL_MODE_ENV_FLAG,
+    STRUCTURAL_PPR_ALPHA,
+    STRUCTURAL_PPR_ITERATIONS,
+    STRUCTURAL_PPR_TOLERANCE,
 )
 
 _MARKDOWN_LANGUAGES = frozenset({"markdown"})
+_STRUCTURAL_MODES = frozenset({"spreading", "ppr"})
 
 
 def node_id_for(result) -> str:
@@ -97,3 +104,117 @@ def spreading_activation(
 
     ranked = sorted(activation.items(), key=lambda item: (-item[1], item[0]))
     return [node_id for node_id, _score in ranked if node_id in allowed]
+
+
+def personalized_pagerank(
+    graph: dict,
+    seed_ids: Sequence[str],
+    allowed_ids: Iterable[str],
+    *,
+    alpha: float = STRUCTURAL_PPR_ALPHA,
+    iterations: int = STRUCTURAL_PPR_ITERATIONS,
+    tolerance: float = STRUCTURAL_PPR_TOLERANCE,
+) -> List[str]:
+    """
+    Random-Walk-with-Restart / Personalized PageRank sobre o grafo.
+
+    Respeita `is_noise_hub` (não espalha massa através de hubs de ruído; trata-os
+    como nós dangling que teleportam de volta às sementes) e limita vizinhos por
+    `STRUCTURAL_MAX_NEIGHBORS_PER_NODE`. Devolve apenas ids em `allowed_ids`
+    ordenados por `(-score, node_id)`.
+    """
+    if not seed_ids or iterations <= 0:
+        return []
+    if not (0.0 < alpha <= 1.0):
+        raise ValueError(f"alpha do PPR deve estar em (0, 1]; recebido {alpha!r}.")
+
+    seeds = list(dict.fromkeys(seed_ids))
+    allowed: Set[str] = set(allowed_ids)
+    nodes_by_id: Dict[str, dict] = graph.get("_nodes_by_id") or {}
+    adjacency: Dict[str, list] = graph.get("_adjacency") or {}
+
+    seed_weight = 1.0 / len(seeds)
+    neighbors_cache: Dict[str, List[str]] = {}
+
+    def _effective_neighbors(node_id: str) -> List[str]:
+        cached = neighbors_cache.get(node_id)
+        if cached is not None:
+            return cached
+        node = nodes_by_id.get(node_id) or {"id": node_id}
+        if is_noise_hub(node):
+            neighbors_cache[node_id] = []
+            return []
+        raw_neighbors = adjacency.get(node_id) or []
+        trimmed = sorted({neighbor for neighbor, _kind in raw_neighbors})[
+            :STRUCTURAL_MAX_NEIGHBORS_PER_NODE
+        ]
+        neighbors_cache[node_id] = trimmed
+        return trimmed
+
+    scores: Dict[str, float] = {seed_id: seed_weight for seed_id in seeds}
+    stay_prob = 1.0 - alpha
+
+    for _ in range(iterations):
+        next_scores: Dict[str, float] = {seed_id: alpha * seed_weight for seed_id in seeds}
+        dangling_mass = 0.0
+
+        for node_id, mass in scores.items():
+            if mass <= 0.0:
+                continue
+            neighbor_ids = _effective_neighbors(node_id)
+            if not neighbor_ids:
+                dangling_mass += stay_prob * mass
+                continue
+            share = (stay_prob * mass) / len(neighbor_ids)
+            for neighbor_id in neighbor_ids:
+                next_scores[neighbor_id] = next_scores.get(neighbor_id, 0.0) + share
+
+        if dangling_mass > 0.0:
+            bonus = dangling_mass * seed_weight
+            for seed_id in seeds:
+                next_scores[seed_id] = next_scores.get(seed_id, 0.0) + bonus
+
+        all_ids = set(scores.keys()) | set(next_scores.keys())
+        delta = sum(abs(next_scores.get(nid, 0.0) - scores.get(nid, 0.0)) for nid in all_ids)
+        scores = next_scores
+        if delta < tolerance:
+            break
+
+    ranked = sorted(scores.items(), key=lambda item: (-item[1], item[0]))
+    return [node_id for node_id, score in ranked if score > 0.0 and node_id in allowed]
+
+
+def resolve_structural_mode(environ: Optional[Mapping[str, str]] = None) -> str:
+    """Resolve `ATLAS_STRUCTURAL_MODE` (`spreading` padrão ou `ppr`)."""
+    env = environ if environ is not None else os.environ
+    raw = str(env.get(STRUCTURAL_MODE_ENV_FLAG, "spreading") or "spreading").strip().lower()
+    if raw in _STRUCTURAL_MODES:
+        return raw
+    print(
+        f"[atlas] {STRUCTURAL_MODE_ENV_FLAG}={raw!r} inválido; usando 'spreading'.",
+        file=sys.stderr,
+    )
+    return "spreading"
+
+
+def rank_structural(
+    graph: dict,
+    seed_ids: Sequence[str],
+    allowed_ids: Iterable[str],
+    *,
+    mode: Optional[str] = None,
+) -> List[str]:
+    """Despacha o braço estrutural entre `spreading` e `ppr`."""
+    if mode is None:
+        effective_mode = resolve_structural_mode()
+    else:
+        effective_mode = mode.strip().lower()
+        if effective_mode not in _STRUCTURAL_MODES:
+            print(
+                f"[atlas] mode={mode!r} inválido para rank_structural; usando 'spreading'.",
+                file=sys.stderr,
+            )
+            effective_mode = "spreading"
+    if effective_mode == "ppr":
+        return personalized_pagerank(graph, seed_ids, allowed_ids)
+    return spreading_activation(graph, seed_ids, allowed_ids)
