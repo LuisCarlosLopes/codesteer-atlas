@@ -129,3 +129,30 @@ def test_cli_json_suggest_write_dry_run_e_erro(tmp_path):
 
     res_err = runner.invoke(cli, ["--workspace", str(tmp_path / "nope")])
     assert res_err.exit_code == 1
+
+
+def test_census_ignora_symlink_de_arquivo_e_recusa_atlasignore_externo(tmp_path):
+    workspace = tmp_path / "repo"
+    outside = tmp_path / "outside"
+    workspace.mkdir()
+    outside.mkdir()
+    _write(workspace, "src/app.py", "def ok(): pass\n")
+    secret_file = _write(outside, "external.py", "SECRET = 'x'\n")
+    ext_ignore = _write(outside, ".atlasignore", "*.log\n")
+
+    try:
+        (workspace / "link.py").symlink_to(secret_file)
+        (workspace / ".atlasignore").symlink_to(ext_ignore)
+    except OSError:
+        import pytest
+
+        pytest.skip("symlinks não permitidos neste ambiente")
+
+    report = analyze_workspace_census(workspace)
+    assert report.eligible_files == 1
+    assert report.ignored_files >= 1
+
+    import pytest
+
+    with pytest.raises(ValueError, match="symlink"):
+        write_atlasignore_suggestions(workspace, ["fixtures/"])

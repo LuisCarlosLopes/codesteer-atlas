@@ -95,16 +95,35 @@ def test_is_pid_alive_windows_uses_openprocess_never_os_kill(monkeypatch):
 
     calls = []
 
-    class _FakeKernel32:
-        def __init__(self, handle):
-            self._handle = handle
+    class _FakeFn:
+        def __init__(self, impl):
+            self._impl = impl
+            self.argtypes = None
+            self.restype = None
 
-        def OpenProcess(self, access, inherit, pid):
+        def __call__(self, *args):
+            return self._impl(*args)
+
+    class _FakeKernel32:
+        def __init__(self, handle, exit_code=259):
+            self._handle = handle
+            self._exit_code = exit_code
+            self.OpenProcess = _FakeFn(self._open)
+            self.GetExitCodeProcess = _FakeFn(self._get_exit_code)
+            self.CloseHandle = _FakeFn(self._close)
+
+        def _open(self, access, inherit, pid):
             calls.append(("OpenProcess", access, inherit, pid))
             return self._handle
 
-        def CloseHandle(self, handle):
+        def _get_exit_code(self, handle, out_ptr):
+            calls.append(("GetExitCodeProcess", handle))
+            out_ptr._obj.value = self._exit_code
+            return 1
+
+        def _close(self, handle):
             calls.append(("CloseHandle", handle))
+            return 1
 
     def _forbid_kill(*_args, **_kwargs):
         raise AssertionError("os.kill(pid, 0) jamais pode ser chamado no Windows")
@@ -112,10 +131,23 @@ def test_is_pid_alive_windows_uses_openprocess_never_os_kill(monkeypatch):
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(os, "kill", _forbid_kill)
 
-    fake_windll = SimpleNamespace(kernel32=_FakeKernel32(handle=42))
+    fake_windll = SimpleNamespace(kernel32=_FakeKernel32(handle=42, exit_code=259))
     monkeypatch.setattr(ctypes, "windll", fake_windll, raising=False)
     assert sc.is_pid_alive(4321) is True
-    assert calls == [("OpenProcess", 0x1000, False, 4321), ("CloseHandle", 42)]
+    assert calls == [
+        ("OpenProcess", 0x1000, False, 4321),
+        ("GetExitCodeProcess", 42),
+        ("CloseHandle", 42),
+    ]
+
+    calls.clear()
+    fake_windll.kernel32 = _FakeKernel32(handle=42, exit_code=0)
+    assert sc.is_pid_alive(4321) is False
+    assert calls == [
+        ("OpenProcess", 0x1000, False, 4321),
+        ("GetExitCodeProcess", 42),
+        ("CloseHandle", 42),
+    ]
 
     calls.clear()
     fake_windll.kernel32 = _FakeKernel32(handle=0)

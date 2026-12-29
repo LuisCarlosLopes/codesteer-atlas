@@ -340,10 +340,11 @@ _HTML_TEMPLATE = """<!doctype html>
       annotates: { color: "#b392f0", alpha: 0.36, width: 1.08 },
     };
     // Tracado por tier de resolucao (graph.resolution_coverage / edge.origin):
-    // scip = solida, treesitter = tracejada, origem ausente = pontilhada.
+    // scip = solida, treesitter = tracejada, framework_heuristic = traco-ponto, origem ausente = pontilhada.
     const linkDashByOrigin = {
       scip: { dash: null, css: "solid", label: "scip (indice do toolchain)" },
       treesitter: { dash: [6, 4], css: "dashed", label: "treesitter (fallback sintatico)" },
+      framework_heuristic: { dash: [4, 2, 1, 2], css: "dashed", label: "framework_heuristic (convencao de framework)" },
       unknown: { dash: [1, 4], css: "dotted", label: "sem origem declarada" },
     };
     const NODE_REL_SIZE = 4;

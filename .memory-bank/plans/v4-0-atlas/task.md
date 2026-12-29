@@ -22,18 +22,19 @@ Legenda: `[ ]` pendente · `[/]` em andamento · `[x]` concluído · `[!]` bloqu
 
 | Branch | Itens Doc 2.4 | Subagente | Implementação | Consistência/Validação | Code Review | Merge `v4.0` | Evidências / SHA |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `feat/v4-scip-guard-census` | 2.4.2 (`scip-guard`) + 2.4.3 (`atlas-census`) | `ast-graph-engineer` | `[ ]` | `[ ]` | `[ ]` | `[ ]` | — |
-| `feat/v4-multisession-watcher` | 2.4.7 (`pending_files`, `working_tree_dirty`, coordenação multi-sessão) | `context-runtime-engineer` | `[ ]` | `[ ]` | `[ ]` | `[ ]` | — |
+| `feat/v4-scip-guard-census` | 2.4.2 (`scip-guard`) + 2.4.3 (`atlas-census`) | `ast-graph-engineer` | `[x]` | `[x]` (`PASS`, `866 passed`, 89.43%) | `[x]` (`APPROVED`) | `[x]` | `fdd8f6b` → merge `5f01f5e` |
+| `feat/v4-multisession-watcher` | 2.4.7 (`pending_files`, `working_tree_dirty`, coordenação multi-sessão) | `context-runtime-engineer` | `[x]` | `[x]` (`PASS`, `867 passed`, 89.30%) | `[x]` (`APPROVED`) | `[x]` | `dd0c5ce` → merge `81a3109` |
 
 ## Onda 3 — Consolidação e Release `4.0.0`
 
-- [ ] Criar branch `chore/v4-release-integration` a partir de `v4.0`
-- [ ] Atualizar versão para `4.0.0` (`pyproject.toml`, `__init__.py`, manifests de plugin aplicáveis)
-- [ ] Consolidar `CHANGELOG.md` em `[4.0.0]`
-- [ ] Atualizar `README.md` e `CLAUDE.md` com as novidades da v4.0
-- [ ] Registrar decisão formal sobre item 2.4.8 (Kernel Rust/PyO3 condicional)
-- [ ] Validação final (`consistency-validator`) em `origin/main..chore/v4-release-integration`
-- [ ] Code review final (`code-reviewer`) em `origin/main..chore/v4-release-integration`
+- [x] Criar branch `chore/v4-release-integration` a partir de `v4.0`
+- [x] Atualizar versão para `4.0.0` (`pyproject.toml`, `plugin.json`, `.claude-plugin/plugin.json`)
+- [x] Adicionar `framework_heuristic` em `viewer.py` e hardenings `MEDIUM` de `session_cache.py` / `census.py`
+- [x] Consolidar `CHANGELOG.md` em `[4.0.0]`
+- [x] Atualizar `README.md` com as novidades e flags da v4.0
+- [x] Registrar decisão formal sobre item 2.4.8 (Kernel Rust/PyO3 condicional)
+- [/] Validação final (`consistency-validator`) em `origin/main..chore/v4-release-integration`
+- [/] Code review final (`code-reviewer`) em `origin/main..chore/v4-release-integration`
 - [ ] Merge `--no-ff` de `chore/v4-release-integration` em `v4.0`
 - [ ] Verificação final de `git status` e `git log --graph --oneline origin/main..v4.0` (sem `git push`)
 

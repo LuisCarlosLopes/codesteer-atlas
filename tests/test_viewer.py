@@ -280,6 +280,7 @@ def test_write_graph_html_embeds_edge_origin_and_dashes_by_tier(tmp_path):
     assert "dashForLink" in html
     assert 'css: "dashed"' in html
     assert 'css: "dotted"' in html
+    assert "framework_heuristic" in html
 
 
 def test_graph_html_legend_lists_languages_without_resolver(tmp_path):
