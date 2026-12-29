@@ -9,7 +9,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path, PurePath
-from typing import Any, Mapping, Optional
+from typing import Any, Mapping, Optional, Sequence
 from urllib.parse import unquote, urlparse
 
 # 1. Duplica o file descriptor real do stdout (fd 1) para uso exclusivo do
@@ -58,6 +58,7 @@ from codesteer_atlas.config import (  # noqa: E402
     DEFAULT_INDEX_DIR,
     EXPAND_OUTLINE_MAX_MEMBERS,
     EXPAND_OUTLINE_MIN_CHARS,
+    EXPAND_WINDOW_MIN_LINES,
     GRAPH_FILENAME,
     GRAPH_HTML_FILENAME,
     GRAPH_PATH_MAX_HOPS,
@@ -98,6 +99,13 @@ from codesteer_atlas.context_optimization import (  # noqa: E402
     validate_expand_refs,
 )
 from codesteer_atlas.embeddings import FASTEMBED_MODEL_NAME, EmbeddingEngine  # noqa: E402
+from codesteer_atlas.expand_helpers import (  # noqa: E402
+    build_drift_notice,
+    expand_skeleton_enabled,
+    redact_secrets,
+    skeletonize_long_function,
+    window_around_lines,
+)
 from codesteer_atlas.graph import (  # noqa: E402
     affected,
     bfs_path,
@@ -1388,6 +1396,7 @@ def _atlas_context_impl(
 def atlas_expand(
     refs: list[str],
     include_content: bool = True,
+    focus_lines: Optional[list[int]] = None,
     ctx: "Context | None" = None,
 ) -> str:
     """
@@ -1401,22 +1410,28 @@ def atlas_expand(
     Pass up to five `ref` values from a compact `atlas_search` response. Each ref
     identifies a chunk in the current index (not a historical snapshot).
     Legacy Base64 references are also supported. If the file changed or the
-    chunk is gone, the item is marked obsolete without returning stale lines.
+    chunk is gone, the item is marked obsolete without returning stale lines
+    (with a structured `drift` notice on `file_changed`).
     Content comes from the original symbol's indexed line range, including text
-    truncated during indexing. If content_complete is false, pass next_ref to
-    atlas_expand again and concatenate content in content_range order (character
-    offsets, exclusive end). Follow next_ref only if the remaining content is
-    needed; a complete symbol requires all its pages. Continuations are tied to
-    the file hash and need no session cache.
+    truncated during indexing. Known secrets and sensitive config values are
+    redacted with `[REDACTED_SECRET]`. If content_complete is false, pass
+    next_ref to atlas_expand again and concatenate content in content_range
+    order (character offsets, exclusive end). Follow next_ref only if the
+    remaining content is needed; a complete symbol requires all its pages.
+    Continuations are tied to the file hash and need no session cache.
 
     A large class comes back as its header plus `outline`: the class's methods,
     each with its own `ref` and line range. Expand only the methods you need;
-    follow next_ref only if you really need the whole class body.
+    follow next_ref only if you really need the whole class body. Long
+    functions/methods are skeletonized (or windowed when `focus_lines` is
+    provided) with `next_ref` pointing to `:0:raw` for the full body.
 
     Args:
         refs: Start with 1–2 search refs; add only needed evidence (hard limit 5).
         include_content: When true (default), include symbol content when it fits
             the search response budget.
+        focus_lines: Optional 1-indexed lines to keep windowed context around
+            when expanding long functions/methods.
 
     Returns:
         JSON with `results` (location, optional content, optional obsolescence
@@ -1424,7 +1439,7 @@ def atlas_expand(
     """
     _obs_start = time.monotonic()
     try:
-        return _atlas_expand_impl(refs, include_content, ctx, _obs_start)
+        return _atlas_expand_impl(refs, include_content, ctx, _obs_start, focus_lines=focus_lines)
     except Exception as e:
         _finish_observed_error(
             "atlas_expand",
@@ -1436,8 +1451,13 @@ def atlas_expand(
 
 
 def prepare_expand_delivery(
-    storage: StorageBackend, workspace: Path, refs: list[str], *, include_content: bool = True,
+    storage: StorageBackend,
+    workspace: Path,
+    refs: list[str],
+    *,
+    include_content: bool = True,
     budget: Optional[response_budget.ResponseBudget] = None,
+    focus_lines: Optional[Sequence[int]] = None,
 ) -> tuple[str, response_budget.ResponseMeasurement]:
     """Mesma validação e serialização para expansões no MCP e no benchmark."""
     from codesteer_atlas.rationale import decode_references_json, deserialize_rationale_ref
@@ -1503,6 +1523,11 @@ def prepare_expand_delivery(
                     "file_path": rel_path,
                     "lines": [chunk["start_line"], chunk["end_line"]],
                     "symbol": chunk["scope_name"],
+                    "drift": build_drift_notice(
+                        indexed_hash=expected or decoded["file_hash"],
+                        current_hash=current_hash,
+                        file_exists=source_bytes is not None,
+                    ),
                 }
             )
             warnings.append("expand_obsolete")
@@ -1533,27 +1558,90 @@ def prepare_expand_delivery(
                 items.append({"ref": ref, "status": "obsolete", "reason": "invalid_line_range"})
                 warnings.append("expand_obsolete")
                 continue
-            content = "".join(source_lines[start - 1:end])
+            content_lines = source_lines[start - 1:end]
+            raw_content = "".join(content_lines)
+            # Redige segredos antes de calcular offsets/paginação e cut_page.
+            content, redacted_count = redact_secrets(raw_content, rel_path)
+            if redacted_count > 0:
+                entry["secrets_redacted"] = redacted_count
+                warnings.append("secrets_redacted")
             offset = decoded.get("offset", 0)
+            is_raw = bool(decoded.get("raw"))
             if offset > len(content) or (offset and offset == len(content)):
                 items.append({"ref": ref, "status": "invalid_ref", "reason": "invalid_offset"})
                 warnings.append("expand_invalid_ref")
                 continue
             outline = None
-            if offset == 0 and len(content) > EXPAND_OUTLINE_MIN_CHARS and expand_outline_enabled():
+            if (
+                offset == 0
+                and not is_raw
+                and len(content) > EXPAND_OUTLINE_MIN_CHARS
+                and expand_outline_enabled()
+            ):
                 outline = build_class_outline(chunk, storage.get_chunks_in_range(rel_path, start, end))
             if outline is not None:
-                # Classe grande: cabeçalho + métodos com `ref`; `next_ref` segue o corpo inteiro.
+                # Classe grande: cabeçalho extraído do `content` já redigido para
+                # preservar offsets e evitar vazamento de bloco cruzando `header_end`.
                 header_end, members = outline
-                header = "".join(source_lines[start - 1:header_end])
+                header_line_count = max(0, header_end - start + 1)
+                redacted_lines = content.split("\n")
+                header_parts = [line + "\n" for line in redacted_lines[:-1]] + [redacted_lines[-1]]
+                header = "".join(header_parts[:header_line_count])
+                header_offset = len(header)
                 entry["content"] = header
-                entry["content_range"] = [0, len(header)]
+                entry["content_range"] = [0, header_offset]
                 entry["content_complete"] = False
                 entry["outline"] = members[:EXPAND_OUTLINE_MAX_MEMBERS]
                 if len(members) > EXPAND_OUTLINE_MAX_MEMBERS:
                     entry["outline_omitted"] = len(members) - EXPAND_OUTLINE_MAX_MEMBERS
-                entry["next_ref"] = f'{decoded["chunk_id"]}:{expected}:{len(header)}'
+                entry["next_ref"] = f'{decoded["chunk_id"]}:{expected}:{header_offset}'
                 warnings.append("expand_class_outline")
+            elif (
+                offset == 0
+                and not is_raw
+                and chunk.get("scope_type") in {"function", "method"}
+                and expand_skeleton_enabled()
+                and len(content_lines) > EXPAND_WINDOW_MIN_LINES
+            ):
+                if focus_lines:
+                    windowed, windows = window_around_lines(content, start, focus_lines)
+                    if windows and windowed != content:
+                        entry["content"] = windowed
+                        entry["content_range"] = [0, len(windowed)]
+                        entry["content_complete"] = False
+                        entry["windowed"] = True
+                        entry["windows"] = windows
+                        entry["total_lines"] = len(content_lines)
+                        entry["next_ref"] = f'{decoded["chunk_id"]}:{expected}:0:raw'
+                        warnings.append("expand_windowed")
+                    else:
+                        stop = min(len(content), budget.max_chars)
+                        entry["content"] = content[:stop]
+                        entry["content_range"] = [0, stop]
+                        entry["content_complete"] = stop == len(content)
+                        if stop < len(content):
+                            entry["next_ref"] = f'{decoded["chunk_id"]}:{expected}:{stop}'
+                            warnings.append("expand_more_available")
+                else:
+                    skeleton = skeletonize_long_function(
+                        content, start, str(chunk.get("scope_type") or "")
+                    )
+                    if skeleton != content:
+                        entry["content"] = skeleton
+                        entry["content_range"] = [0, len(skeleton)]
+                        entry["content_complete"] = False
+                        entry["skeletonized"] = True
+                        entry["total_lines"] = len(content_lines)
+                        entry["next_ref"] = f'{decoded["chunk_id"]}:{expected}:0:raw'
+                        warnings.append("expand_skeletonized")
+                    else:
+                        stop = min(len(content), budget.max_chars)
+                        entry["content"] = content[:stop]
+                        entry["content_range"] = [0, stop]
+                        entry["content_complete"] = stop == len(content)
+                        if stop < len(content):
+                            entry["next_ref"] = f'{decoded["chunk_id"]}:{expected}:{stop}'
+                            warnings.append("expand_more_available")
             else:
                 # Limita o trabalho do serializador antes da verificação final de bytes/tokens.
                 stop = min(len(content), offset + budget.max_chars)
@@ -1561,7 +1649,8 @@ def prepare_expand_delivery(
                 entry["content_range"] = [offset, stop]
                 entry["content_complete"] = stop == len(content)
                 if stop < len(content):
-                    entry["next_ref"] = f'{decoded["chunk_id"]}:{expected}:{stop}'
+                    raw_suffix = ":raw" if is_raw else ""
+                    entry["next_ref"] = f'{decoded["chunk_id"]}:{expected}:{stop}{raw_suffix}'
                     warnings.append("expand_more_available")
 
         refs_json = chunk.get("references_json")
@@ -1572,11 +1661,19 @@ def prepare_expand_delivery(
                 if rationale_ref is None:
                     continue
                 if rationale_ref.kind == "annotation":
+                    text_value = rationale_ref.text
+                    if isinstance(text_value, str):
+                        text_value, ref_redactions = redact_secrets(text_value, rel_path)
+                        if ref_redactions > 0:
+                            entry["secrets_redacted"] = (
+                                entry.get("secrets_redacted", 0) + ref_redactions
+                            )
+                            warnings.append("secrets_redacted")
                     rationale_refs.append(
                         {
                             "kind": "annotation",
                             "key": rationale_ref.key,
-                            "text": rationale_ref.text,
+                            "text": text_value,
                         }
                     )
                 else:
@@ -1608,7 +1705,12 @@ def prepare_expand_delivery(
         decoded = decode_expand_ref(item["ref"])
         assert decoded is not None
         file_hash = manifest.files[item["file_path"]]
-        item["next_ref"] = f'{decoded["chunk_id"]}:{file_hash}:{item["content_range"][1]}'
+        if item.get("skeletonized") or item.get("windowed"):
+            # Offsets de esqueleto/janela não batem com o corpo integral; aponta para :0:raw.
+            item["next_ref"] = f'{decoded["chunk_id"]}:{file_hash}:0:raw'
+        else:
+            raw_suffix = ":raw" if decoded.get("raw") else ""
+            item["next_ref"] = f'{decoded["chunk_id"]}:{file_hash}:{item["content_range"][1]}{raw_suffix}'
         payload["warnings"] = sorted(set(payload.get("warnings", [])) | {"expand_more_available"})
         return True
 
@@ -1627,13 +1729,19 @@ def _atlas_expand_impl(
     include_content: bool,
     ctx: "Context | None",
     _obs_start: float,
+    *,
+    focus_lines: Optional[Sequence[int]] = None,
 ) -> str:
     _resolve_index_dir_via_roots(ctx)
     storage = StorageBackend(index_dir=INDEX_DIR_PATH)
     if not storage.exists():
         raise _index_not_found_error(storage)
     text, _measurement = prepare_expand_delivery(
-        storage, _index_workspace_root(), refs, include_content=include_content,
+        storage,
+        _index_workspace_root(),
+        refs,
+        include_content=include_content,
+        focus_lines=focus_lines,
     )
     final = json.loads(text)
     return _finish_observed(

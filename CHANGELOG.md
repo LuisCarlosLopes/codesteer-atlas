@@ -44,6 +44,12 @@ projeto adota [Versionamento Semântico](https://semver.org/lang/pt-BR/).
   Router, NestJS, FastAPI, Django e Spring, emitindo arestas com
   `origin="framework_heuristic"`, métricas `metrics.frameworks_detected` e
   degradação isolada por resolver em `stderr`.
+- Segurança de contexto e expansão adaptativa em `atlas_expand` e `atlas_context`:
+  novo módulo puro `expand_helpers.py` com redação determinística de segredos
+  (`[REDACTED_SECRET]`, warning `secrets_redacted`), sinalização estruturada de
+  `drift` em `file_changed`, esqueletização adaptativa e janelamento por
+  `focus_lines` para funções/métodos longos (`ATLAS_EXPAND_SKELETON`, continuação
+  `:0:raw`), e seção opcional `polymorphic_boundaries` em `atlas_context`.
 
 ### Fixed
 

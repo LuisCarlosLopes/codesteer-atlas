@@ -520,3 +520,15 @@ STRUCTURAL_PPR_TOLERANCE = 1e-6
 FRAMEWORK_EDGE_ORIGIN = "framework_heuristic"
 BARREL_MAX_DEPTH = 3
 TSCONFIG_EXTENDS_MAX_DEPTH = 8
+
+# ---------------------------------------------------------------------------
+# v4.0 — Segurança de contexto e expansão adaptativa (item 2.4.5)
+# Bloco mantido ao final do arquivo para reduzir conflitos entre branches.
+# ---------------------------------------------------------------------------
+
+EXPAND_WINDOW_MIN_LINES = 120
+EXPAND_CALLSITE_WINDOW_LINES = 28
+# Ligado por padrão; "0"/"false" desliga esqueletização/janelamento no expand.
+EXPAND_SKELETON_ENV_FLAG = "ATLAS_EXPAND_SKELETON"
+SECRET_REDACTION_MARKER = "[REDACTED_SECRET]"
+CONTEXT_POLYMORPHIC_LIMIT = 8

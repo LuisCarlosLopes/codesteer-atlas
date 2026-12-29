@@ -12,7 +12,12 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from codesteer_atlas.config import (
     CONTEXT_BUDGET_BY_SECTION,
+    CONTEXT_POLYMORPHIC_LIMIT,
     CONTEXT_RESPONSE_MAX_CHARS,
+)
+from codesteer_atlas.expand_helpers import (
+    detect_polymorphic_boundaries,
+    redact_secrets,
 )
 from codesteer_atlas.graph import (
     _node_summary,
@@ -35,6 +40,53 @@ INTENT_SECTIONS = {
     "understand": ("symbol", "layer", "neighbors", "brief_layer"),
 }
 _RELATION_KINDS = frozenset({"calls", "imports"})
+_NON_CODE_KEYS = frozenset(
+    {
+        "id",
+        "node_id",
+        "file_path",
+        "via",
+        "kind",
+        "repo",
+        "role",
+        "rank_basis",
+        "confidence",
+        "reason",
+        "hint",
+        "type",
+        "authored_at",
+        "committed_at",
+        "reverted_commit_id",
+        "files_touched",
+    }
+)
+
+
+def _redact_context_value(value: Any, default_path: str) -> Tuple[Any, int]:
+    """Redige segredos em trechos de texto do contexto sem alterar ids/caminhos."""
+    if isinstance(value, str):
+        return redact_secrets(value, default_path)
+    if isinstance(value, list):
+        total = 0
+        out = []
+        for item in value:
+            cleaned, count = _redact_context_value(item, default_path)
+            out.append(cleaned)
+            total += count
+        return out, total
+    if isinstance(value, dict):
+        item_path = str(value.get("file_path") or default_path)
+        total = 0
+        out_dict: Dict[str, Any] = {}
+        for key, inner in value.items():
+            if key in _NON_CODE_KEYS:
+                out_dict[key] = inner
+                continue
+            cleaned, count = _redact_context_value(inner, item_path)
+            out_dict[key] = cleaned
+            total += count
+        return out_dict, total
+    return value, 0
 
 
 def _serialized_len(payload: Any) -> int:
@@ -152,6 +204,14 @@ def _enforce_context_budget(payload: dict, max_chars: int) -> None:
                 _mark(name)
         if sections.pop("file_summary", None) is not None:
             _mark("file_summary")
+        if _serialized_len(payload) <= max_chars:
+            return
+        poly = sections.get("polymorphic_boundaries")
+        while isinstance(poly, list) and poly and _serialized_len(payload) > max_chars:
+            poly.pop()
+            _mark("polymorphic_boundaries")
+        if isinstance(poly, list) and not poly:
+            sections.pop("polymorphic_boundaries", None)
         if _serialized_len(payload) <= max_chars:
             return
         for name in list(sections):
@@ -568,9 +628,28 @@ def build_context(
                 sections["file_summary"] = file_summary
                 section_names = ("symbol", "file_summary", "layer", "neighbors", "brief_layer")
 
+    poly_boundaries = detect_polymorphic_boundaries(
+        graph, node, limit=CONTEXT_POLYMORPHIC_LIMIT
+    )
+    if poly_boundaries:
+        sections["polymorphic_boundaries"] = poly_boundaries
+        section_names = (*section_names, "polymorphic_boundaries")
+
+    default_path = str(node.get("file_path") or "")
+    redacted_total = 0
+    for sec_name in list(sections):
+        cleaned_sec, sec_count = _redact_context_value(sections[sec_name], default_path)
+        sections[sec_name] = cleaned_sec
+        redacted_total += sec_count
+    if redacted_total > 0:
+        warnings.append("secrets_redacted")
+
     sections = apply_section_quotas(section_names, sections, truncated)
+    target_summary, target_redactions = _redact_context_value(_node_summary(node), default_path)
+    if target_redactions > 0:
+        warnings.append("secrets_redacted")
     payload: Dict[str, Any] = {
-        "target": _node_summary(node),
+        "target": target_summary,
         "intent": intent,
         "sections": sections,
         "warnings": sorted(set(warnings)),
